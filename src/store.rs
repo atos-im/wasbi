@@ -526,13 +526,6 @@ impl Store {
                     }
                 }
             }
-            // Verify the translation worked by checking the func_indices
-            #[cfg(feature = "spec-test-internals")]
-            for seg in module.get_element_segments() {
-                if !seg.item_expr_infos.is_empty() {
-                    // This is reachable during spec testing
-                }
-            }
         }
 
         // 5. Resolve memory imports (owned copies)
