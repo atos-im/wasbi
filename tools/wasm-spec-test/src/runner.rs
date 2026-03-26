@@ -1,24 +1,15 @@
-use crate::wasm::decoder::{ExportKind, FuncTypeDef, ImportKind, WasmModule};
-use crate::wasm::instance::{
-    bytes_to_string, copy_function_from_module, exported_global_index,
-    exported_memory_index, exported_table_index, function_type,
-    function_type_idx, nth_function_import,
-};
-use crate::wasm::linker::{
-    cross_module_type_subtype, decode_valtype_byte, func_types_match,
-    global_types_compatible, type_indices_equivalent, value_matches_type,
-};
-use crate::wasm::store::{
-    self, ResolvedGlobal, ResolvedMemory, ResolvedTable,
-};
-use crate::wasm::runtime::{ExecResult, WasmInstance};
-use crate::wasm::types::{RuntimeClass, ValType, Value, V128, WasmError};
+use crate::wasm::decoder::WasmModule;
+use crate::wasm::runtime::ExecResult;
+use crate::wasm::store::Store;
+use crate::wasm::types::{Value, V128, WasmError};
 use anyhow::{Context, Result, anyhow, bail};
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use wasbi::config::Config;
+use wasbi::engine::Engine;
+use wasbi::linker::ExternVal;
+use wasbi::types::RuntimeClass;
 use wast::{
     QuoteWat, WastDirective, WastExecute, WastRet, Wat,
     core::{NanPattern, V128Pattern, WastArgCore, WastRetCore},
@@ -29,6 +20,10 @@ use wast::{
 
 const DEFAULT_FUEL: u64 = 1_000_000_000;
 const SPECTEST_MODULE: &str = "spectest";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Legacy EH preprocessor (~600 lines) — pure text transformation, kept as-is
+// ═══════════════════════════════════════════════════════════════════════════
 
 /// Preprocess legacy exception handling syntax that the `wast` crate can't parse.
 /// Transforms folded `(try (do ...) (catch ...) ...)` into flat form:
@@ -87,10 +82,9 @@ fn preprocess_legacy_eh(input: &str) -> String {
         if bytes[i] == b'(' && matches_keyword(bytes, i + 1, b"try") {
             let after = i + 1 + 3;
             if after >= len || !is_ident_char(bytes[after]) {
-                // Found `(try` — emit `try` (without the opening paren)
                 out.push_str("try");
                 i = after;
-                try_stack.push(true); // assume needs `end` until we see `delegate`
+                try_stack.push(true);
                 continue;
             }
         }
@@ -99,35 +93,23 @@ fn preprocess_legacy_eh(input: &str) -> String {
         if bytes[i] == b'(' && matches_keyword(bytes, i + 1, b"do") {
             let after = i + 1 + 2;
             if after >= len || !is_ident_char(bytes[after]) {
-                // Skip `(do`
                 i = after;
-                // If followed by `)` immediately (empty do), skip that too
                 let mut j = i;
                 while j < len && (bytes[j] == b' ' || bytes[j] == b'\t' || bytes[j] == b'\n' || bytes[j] == b'\r') {
                     j += 1;
                 }
                 if j < len && bytes[j] == b')' {
-                    // `(do)` — skip the closing paren
                     i = j + 1;
                 } else {
-                    // `(do <body>)` — need to find and skip matching closing paren
-                    // We consume the body normally and track parens
-                    // The closing `)` of `(do ...)` will be consumed by skip_matching_close
                     let body_end = find_matching_close(bytes, i);
-                    // Output everything inside, but not the final `)`
                     while i < body_end {
-                        // Recursively handle nested try/do/catch within the do body
-                        // Just output character by character — nested patterns will be
-                        // caught by the main loop
                         out.push(bytes[i] as char);
                         i += 1;
                     }
-                    // Skip the closing `)` of `(do ...)`
                     if i < len && bytes[i] == b')' {
                         i += 1;
                     }
                 }
-                // Emit newline for readability
                 out.push('\n');
                 continue;
             }
@@ -139,27 +121,23 @@ fn preprocess_legacy_eh(input: &str) -> String {
             if after < len && bytes[after] == b'_' {
                 // This is `(catch_all` — handle below
             } else if after >= len || !is_ident_char(bytes[after]) {
-                // `(catch $tag ...)`  — emit `catch` + tag, unwrap parens
                 out.push_str("catch");
                 i = after;
-                // Read the tag name
                 while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
                     out.push(bytes[i] as char);
                     i += 1;
                 }
-                // Copy tag name (e.g., $e0 or a number)
                 while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b')' {
                     out.push(bytes[i] as char);
                     i += 1;
                 }
-                // Now we need to output the body and skip the closing `)`
                 let close = find_matching_close_from(bytes, i, 0);
                 while i < close {
                     out.push(bytes[i] as char);
                     i += 1;
                 }
                 if i < len && bytes[i] == b')' {
-                    i += 1; // skip closing paren
+                    i += 1;
                 }
                 out.push('\n');
                 continue;
@@ -172,7 +150,6 @@ fn preprocess_legacy_eh(input: &str) -> String {
             if after >= len || !is_ident_char(bytes[after]) {
                 out.push_str("catch_all");
                 i = after;
-                // Output body and skip closing `)`
                 let close = find_matching_close_from(bytes, i, 0);
                 while i < close {
                     out.push(bytes[i] as char);
@@ -192,15 +169,13 @@ fn preprocess_legacy_eh(input: &str) -> String {
             if after >= len || !is_ident_char(bytes[after]) {
                 out.push_str("delegate");
                 i = after;
-                // Copy label and skip closing `)`
                 while i < len && bytes[i] != b')' {
                     out.push(bytes[i] as char);
                     i += 1;
                 }
                 if i < len && bytes[i] == b')' {
-                    i += 1; // skip `)` of `(delegate ...)`
+                    i += 1;
                 }
-                // Mark current try as not needing `end`
                 if let Some(last) = try_stack.last_mut() {
                     *last = false;
                 }
@@ -209,34 +184,8 @@ fn preprocess_legacy_eh(input: &str) -> String {
             }
         }
 
-        // Match `)` that closes a `(try` — emit `end` if needed
+        // Match `)` that closes a `(try`
         if bytes[i] == b')' && !try_stack.is_empty() {
-            // Check if this `)` is the one closing the try block.
-            // We need to check the paren depth: the try's closing `)` is at depth 0
-            // relative to the try block. But since we removed the opening `(` of `(try`,
-            // we need a different approach: we check if this `)` would be unmatched
-            // in the current context (i.e., it's not closing any sub-expression).
-
-            // Count open parens from the position after the last try started
-            // Actually, let's just look ahead: if the next non-whitespace after this `)` is
-            // another `)` or a top-level directive, then this might be our try-closer.
-            // A simpler approach: just track paren depth since the try started.
-
-            // For simplicity, check if this `)` is "extra" (would be unbalanced)
-            // by scanning forward from this point. If removing it still leaves valid
-            // syntax, it was the try closer.
-
-            // Actually the simplest reliable way: this `)` was originally matching
-            // the `(try` we removed. We can detect it by checking if there's an
-            // unmatched `)` — but that's complex. Let me use a different approach:
-            // just output it and let the paren balancing work out.
-            // The `(try` open paren was removed, so one `)` will be extra.
-            // We rely on the fact that the `)` immediately after the last
-            // catch/catch_all/delegate block is the try closer.
-
-            // Better approach: don't try to detect — just output `)` normally.
-            // The unbalanced `)` will cause issues. Instead, we need to track this
-            // properly.
             out.push(')');
             i += 1;
             continue;
@@ -246,25 +195,13 @@ fn preprocess_legacy_eh(input: &str) -> String {
         i += 1;
     }
 
-    // The approach above has a flaw: we removed `(` from `(try` but not the matching `)`.
-    // And we removed both `(` and `)` from `(do ...)`, `(catch ...)`, etc.
-    // So the try's `)` is still there and unmatched. We need to remove it.
-    // Let's use a second pass to fix paren balance, or better yet, redo the approach.
-
-    // Actually, let me just do a second pass: re-run the preprocessor on the output
-    // to handle any nested cases, then fix paren balance.
-
-    // Simpler: let me rewrite using a proper recursive approach.
     drop(out);
     drop(try_stack);
     preprocess_legacy_eh_proper(input)
 }
 
-/// Find the position of the matching closing `)` starting from `start`,
-/// where `start` points to the first char AFTER `(keyword`.
-/// Counts nested `(...)` pairs and returns the position of the closing `)`.
 fn find_matching_close(bytes: &[u8], start: usize) -> usize {
-    let mut depth = 1; // we're already inside one `(`
+    let mut depth = 1;
     let mut i = start;
     let len = bytes.len();
     while i < len {
@@ -276,11 +213,9 @@ fn find_matching_close(bytes: &[u8], start: usize) -> usize {
                 return i;
             }
         } else if bytes[i] == b';' && i + 1 < len && bytes[i + 1] == b';' {
-            // line comment
             while i < len && bytes[i] != b'\n' { i += 1; }
             continue;
         } else if bytes[i] == b'"' {
-            // string literal
             i += 1;
             while i < len && bytes[i] != b'"' {
                 if bytes[i] == b'\\' { i += 1; }
@@ -289,10 +224,9 @@ fn find_matching_close(bytes: &[u8], start: usize) -> usize {
         }
         i += 1;
     }
-    start // fallback
+    start
 }
 
-/// Like find_matching_close but starts with a given depth.
 fn find_matching_close_from(bytes: &[u8], start: usize, extra_depth: usize) -> usize {
     let mut depth: i32 = extra_depth as i32;
     let mut i = start;
@@ -323,7 +257,6 @@ fn find_matching_close_from(bytes: &[u8], start: usize, extra_depth: usize) -> u
 fn matches_keyword(bytes: &[u8], start: usize, keyword: &[u8]) -> bool {
     let end = start + keyword.len();
     if end > bytes.len() { return false; }
-    // Skip leading whitespace
     &bytes[start..end] == keyword
 }
 
@@ -332,7 +265,6 @@ fn is_ident_char(b: u8) -> bool {
 }
 
 /// Proper recursive preprocessor for legacy EH syntax.
-/// Processes the input as an S-expression stream, transforming legacy try blocks.
 fn preprocess_legacy_eh_proper(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len() + 256);
@@ -341,19 +273,15 @@ fn preprocess_legacy_eh_proper(input: &str) -> String {
     out
 }
 
-/// Process a stream of S-expressions or atoms.
-/// If `inside_paren` is true, we stop when we hit the unmatched `)`.
 fn process_sexp_stream(bytes: &[u8], pos: &mut usize, out: &mut String, inside_paren: bool) {
     let len = bytes.len();
     while *pos < len {
-        // Skip whitespace
         if bytes[*pos].is_ascii_whitespace() {
             out.push(bytes[*pos] as char);
             *pos += 1;
             continue;
         }
 
-        // Line comment
         if *pos + 1 < len && bytes[*pos] == b';' && bytes[*pos + 1] == b';' {
             while *pos < len && bytes[*pos] != b'\n' {
                 out.push(bytes[*pos] as char);
@@ -362,7 +290,6 @@ fn process_sexp_stream(bytes: &[u8], pos: &mut usize, out: &mut String, inside_p
             continue;
         }
 
-        // Block comment
         if *pos + 1 < len && bytes[*pos] == b'(' && bytes[*pos + 1] == b';' {
             let start = *pos;
             *pos += 2;
@@ -380,17 +307,15 @@ fn process_sexp_stream(bytes: &[u8], pos: &mut usize, out: &mut String, inside_p
             continue;
         }
 
-        // Closing paren
         if bytes[*pos] == b')' {
             if inside_paren {
-                return; // don't consume the `)`, caller handles it
+                return;
             }
             out.push(')');
             *pos += 1;
             continue;
         }
 
-        // Opening paren — check what follows
         if bytes[*pos] == b'(' {
             *pos += 1;
             skip_whitespace(bytes, pos);
@@ -406,7 +331,6 @@ fn process_sexp_stream(bytes: &[u8], pos: &mut usize, out: &mut String, inside_p
             } else if peek_keyword(bytes, *pos, b"delegate") {
                 process_delegate(bytes, pos, out);
             } else {
-                // Normal S-expression — output `(`, process contents, output `)`
                 out.push('(');
                 process_sexp_stream(bytes, pos, out, true);
                 if *pos < bytes.len() && bytes[*pos] == b')' {
@@ -417,7 +341,6 @@ fn process_sexp_stream(bytes: &[u8], pos: &mut usize, out: &mut String, inside_p
             continue;
         }
 
-        // String literal
         if bytes[*pos] == b'"' {
             out.push('"');
             *pos += 1;
@@ -441,9 +364,7 @@ fn process_sexp_stream(bytes: &[u8], pos: &mut usize, out: &mut String, inside_p
             continue;
         }
 
-        // Atom (identifier, number, keyword, etc.)
         while *pos < len && !bytes[*pos].is_ascii_whitespace() && bytes[*pos] != b'(' && bytes[*pos] != b')' && bytes[*pos] != b'"' {
-            // Handle line comments within atom scanning
             if bytes[*pos] == b';' && *pos + 1 < len && bytes[*pos + 1] == b';' {
                 break;
             }
@@ -463,33 +384,25 @@ fn peek_keyword(bytes: &[u8], pos: usize, kw: &[u8]) -> bool {
     let end = pos + kw.len();
     if end > bytes.len() { return false; }
     if &bytes[pos..end] != kw { return false; }
-    // Must be followed by non-ident char or EOF
     end >= bytes.len() || !is_ident_char(bytes[end])
 }
 
-/// Process `(try ...)` — already consumed `(`, pos points at `try`
 fn process_try_block(bytes: &[u8], pos: &mut usize, out: &mut String) {
-    // Emit `try` without surrounding parens
     out.push_str("try");
-    *pos += 3; // skip "try"
+    *pos += 3;
 
-    // Copy block type annotations (e.g., `$label`, `(result i32)`)
-    // and then process the body which should contain (do ...) (catch ...) etc.
     let mut has_delegate = false;
 
-    // Process the contents of the try block
     while *pos < bytes.len() {
         skip_whitespace_emit(bytes, pos, out);
 
         if *pos >= bytes.len() { break; }
 
-        // Closing `)` of the `(try ...)`
         if bytes[*pos] == b')' {
-            *pos += 1; // consume it (don't output — we removed the `(`)
+            *pos += 1;
             break;
         }
 
-        // Opening `(` of a sub-expression
         if bytes[*pos] == b'(' {
             *pos += 1;
             skip_whitespace(bytes, pos);
@@ -504,7 +417,6 @@ fn process_try_block(bytes: &[u8], pos: &mut usize, out: &mut String) {
                 process_delegate(bytes, pos, out);
                 has_delegate = true;
             } else if peek_keyword(bytes, *pos, b"result") {
-                // `(result ...)` — part of block type, output normally
                 out.push('(');
                 process_sexp_stream(bytes, pos, out, true);
                 if *pos < bytes.len() && bytes[*pos] == b')' {
@@ -512,7 +424,6 @@ fn process_try_block(bytes: &[u8], pos: &mut usize, out: &mut String) {
                     *pos += 1;
                 }
             } else {
-                // Something else — output normally
                 out.push('(');
                 process_sexp_stream(bytes, pos, out, true);
                 if *pos < bytes.len() && bytes[*pos] == b')' {
@@ -523,7 +434,6 @@ fn process_try_block(bytes: &[u8], pos: &mut usize, out: &mut String) {
             continue;
         }
 
-        // Label like `$t` or `$label`
         if bytes[*pos] == b'$' {
             while *pos < bytes.len() && !bytes[*pos].is_ascii_whitespace() && bytes[*pos] != b'(' && bytes[*pos] != b')' {
                 out.push(bytes[*pos] as char);
@@ -532,7 +442,6 @@ fn process_try_block(bytes: &[u8], pos: &mut usize, out: &mut String) {
             continue;
         }
 
-        // Other atom
         while *pos < bytes.len() && !bytes[*pos].is_ascii_whitespace() && bytes[*pos] != b'(' && bytes[*pos] != b')' {
             out.push(bytes[*pos] as char);
             *pos += 1;
@@ -544,30 +453,23 @@ fn process_try_block(bytes: &[u8], pos: &mut usize, out: &mut String) {
     }
 }
 
-/// Process `(do ...)` — already consumed `(`, pos points at `do`.
-/// Removes the `do` wrapper and outputs just the body.
 fn process_do_block(bytes: &[u8], pos: &mut usize, out: &mut String) {
-    *pos += 2; // skip "do"
-    // Process body contents
+    *pos += 2;
     process_sexp_stream(bytes, pos, out, true);
-    // Skip closing `)`
     if *pos < bytes.len() && bytes[*pos] == b')' {
         *pos += 1;
     }
     out.push('\n');
 }
 
-/// Process `(catch $tag ...)` — already consumed `(`, pos points at `catch`.
 fn process_catch_block(bytes: &[u8], pos: &mut usize, out: &mut String) {
     out.push_str(" catch");
-    *pos += 5; // skip "catch"
-    // Copy tag
+    *pos += 5;
     skip_whitespace_emit(bytes, pos, out);
     while *pos < bytes.len() && !bytes[*pos].is_ascii_whitespace() && bytes[*pos] != b')' && bytes[*pos] != b'(' {
         out.push(bytes[*pos] as char);
         *pos += 1;
     }
-    // Process handler body
     process_sexp_stream(bytes, pos, out, true);
     if *pos < bytes.len() && bytes[*pos] == b')' {
         *pos += 1;
@@ -575,11 +477,9 @@ fn process_catch_block(bytes: &[u8], pos: &mut usize, out: &mut String) {
     out.push('\n');
 }
 
-/// Process `(catch_all ...)` — already consumed `(`, pos points at `catch_all`.
 fn process_catch_all_block(bytes: &[u8], pos: &mut usize, out: &mut String) {
     out.push_str(" catch_all");
-    *pos += 9; // skip "catch_all"
-    // Process handler body
+    *pos += 9;
     process_sexp_stream(bytes, pos, out, true);
     if *pos < bytes.len() && bytes[*pos] == b')' {
         *pos += 1;
@@ -587,11 +487,9 @@ fn process_catch_all_block(bytes: &[u8], pos: &mut usize, out: &mut String) {
     out.push('\n');
 }
 
-/// Process `(delegate $label)` — already consumed `(`, pos points at `delegate`.
 fn process_delegate(bytes: &[u8], pos: &mut usize, out: &mut String) {
     out.push_str(" delegate");
-    *pos += 8; // skip "delegate"
-    // Copy label/index
+    *pos += 8;
     while *pos < bytes.len() && bytes[*pos] != b')' {
         out.push(bytes[*pos] as char);
         *pos += 1;
@@ -608,6 +506,10 @@ fn skip_whitespace_emit(bytes: &[u8], pos: &mut usize, out: &mut String) {
         *pos += 1;
     }
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Runner types
+// ═══════════════════════════════════════════════════════════════════════════
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileStatus {
@@ -681,8 +583,6 @@ enum DirectiveOutcome {
 struct RunnerError {
     kind: &'static str,
     message: String,
-    /// If this error is an uncaught exception, carry the exception info
-    /// so it can be propagated to a caller's try_table.
     exception: Option<(u32, Vec<Value>)>,
 }
 
@@ -710,51 +610,161 @@ impl RunnerError {
 
 type RunnerResult<T> = std::result::Result<T, RunnerError>;
 
-struct InstanceRecord {
-    instance: WasmInstance,
-}
-
-type InstanceHandle = Rc<RefCell<InstanceRecord>>;
+// ═══════════════════════════════════════════════════════════════════════════
+// WastRunner — uses Store + Linker APIs
+// ═══════════════════════════════════════════════════════════════════════════
 
 pub struct WastRunner {
     verbose: bool,
+    store: Store,
     module_definitions: HashMap<String, Vec<u8>>,
-    instances: HashMap<String, InstanceHandle>,
-    current: Option<InstanceHandle>,
+    current_instance: Option<usize>,
     anonymous_instances: usize,
-    /// Memory sharing pairs: (importer, importer_mem_idx, exporter, exporter_mem_idx).
-    /// When either side's memory changes, sync to the other.
-    memory_shares: Vec<(InstanceHandle, usize, InstanceHandle, usize)>,
-    /// Whether GC-proposal features are enabled for this test file.
     gc_enabled: bool,
-    /// Whether multi-memory proposal is enabled for this test file.
     multi_memory_enabled: bool,
-    /// Whether multiple tables should be rejected (threads-only tests).
     reject_multi_table: bool,
-    /// The handle used in the last invoke/execute, for unwrapping externrefs.
-    last_invoke_handle: Option<InstanceHandle>,
+    last_invoke_idx: Option<usize>,
 }
 
 impl WastRunner {
     pub fn new(verbose: bool) -> Self {
+        let mut config = Config::default();
+        config.fuel = DEFAULT_FUEL;
+        config.runtime_class = RuntimeClass::BestEffort;
+        let engine = Engine::new(config);
+        let mut store = Store::new(engine);
+
+        // Register spectest host functions in linker
+        let v = verbose;
+        store.linker().func_wrap("spectest", "print", move |_caller, _args| {
+            if v { println!("[spectest] print()"); }
+            Ok(None)
+        });
+        let v = verbose;
+        store.linker().func_wrap("spectest", "print_i32", move |_caller, args| {
+            if v { println!("[spectest] print_i32({})", args.get(0).copied().unwrap_or(Value::I32(0)).as_i32()); }
+            Ok(None)
+        });
+        let v = verbose;
+        store.linker().func_wrap("spectest", "print_i64", move |_caller, args| {
+            if v { println!("[spectest] print_i64({})", args.get(0).copied().unwrap_or(Value::I64(0)).as_i64()); }
+            Ok(None)
+        });
+        let v = verbose;
+        store.linker().func_wrap("spectest", "print_f32", move |_caller, args| {
+            if v { println!("[spectest] print_f32({:?})", args.get(0).copied().unwrap_or(Value::F32(0.0))); }
+            Ok(None)
+        });
+        let v = verbose;
+        store.linker().func_wrap("spectest", "print_f64", move |_caller, args| {
+            if v { println!("[spectest] print_f64({:?})", args.get(0).copied().unwrap_or(Value::F64(0.0))); }
+            Ok(None)
+        });
+        let v = verbose;
+        store.linker().func_wrap("spectest", "print_i32_f32", move |_caller, args| {
+            if v {
+                let i = args.get(0).copied().unwrap_or(Value::I32(0)).as_i32();
+                let f = args.get(1).copied().unwrap_or(Value::F32(0.0)).as_f32();
+                println!("[spectest] print_i32_f32({i}, {f:?})");
+            }
+            Ok(None)
+        });
+        let v = verbose;
+        store.linker().func_wrap("spectest", "print_f64_f64", move |_caller, args| {
+            if v {
+                let a = args.get(0).copied().unwrap_or(Value::F64(0.0)).as_f64();
+                let b = args.get(1).copied().unwrap_or(Value::F64(0.0)).as_f64();
+                println!("[spectest] print_f64_f64({a:?}, {b:?})");
+            }
+            Ok(None)
+        });
+        let v = verbose;
+        store.linker().func_wrap("spectest", "print32", move |_caller, args| {
+            if v { println!("[spectest] print32({})", args.get(0).copied().unwrap_or(Value::I32(0)).as_i32()); }
+            Ok(None)
+        });
+        let v = verbose;
+        store.linker().func_wrap("spectest", "print64", move |_caller, args| {
+            if v { println!("[spectest] print64({})", args.get(0).copied().unwrap_or(Value::I64(0)).as_i64()); }
+            Ok(None)
+        });
+
+        // Register wasbi host functions
+        store.linker().func_wrap("wasbi", "sys_yield", |_caller, _args| {
+            Ok(Some(Value::I32(0)))
+        });
+        store.linker().func_wrap("wasbi", "sys_send", |caller, args| {
+            let _mailbox_id = args[0].as_i32();
+            let ptr = args[1].as_i32() as usize;
+            let len = args[2].as_i32() as usize;
+            let end = ptr.checked_add(len).ok_or(WasmError::MemoryOutOfBounds)?;
+            let mem_size = caller.memory_size(0).unwrap_or(0);
+            if end > mem_size {
+                return Err(WasmError::MemoryOutOfBounds);
+            }
+            Ok(Some(Value::I32(0)))
+        });
+        store.linker().func_wrap("wasbi", "sys_recv", |caller, args| {
+            let _mailbox_id = args[0].as_i32();
+            let ptr = args[1].as_i32() as usize;
+            let capacity = args[2].as_i32() as usize;
+            let end = ptr.checked_add(capacity).ok_or(WasmError::MemoryOutOfBounds)?;
+            let mem_size = caller.memory_size(0).unwrap_or(0);
+            if end > mem_size {
+                return Err(WasmError::MemoryOutOfBounds);
+            }
+            Ok(Some(Value::I32(0)))
+        });
+        store.linker().func_wrap("wasbi", "sys_exit", |mut caller, args| {
+            caller.set_finished(true);
+            Ok(Some(Value::I32(args[0].as_i32())))
+        });
+        store.linker().func_wrap("wasbi", "sys_energy_get", |caller, _args| {
+            Ok(Some(Value::I64(caller.fuel() as i64)))
+        });
+        store.linker().func_wrap("wasbi", "log", |caller, args| {
+            let ptr = args[0].as_i32() as usize;
+            let len = args[1].as_i32() as usize;
+            let end = ptr.checked_add(len).ok_or(WasmError::MemoryOutOfBounds)?;
+            let mem_size = caller.memory_size(0).unwrap_or(0);
+            if end > mem_size {
+                return Err(WasmError::MemoryOutOfBounds);
+            }
+            Ok(None)
+        });
+
+        // Register spectest globals via ExternVal::Global pointing to a spectest instance.
+        // We create a minimal spectest module with the required globals, memory, and table.
+        let spectest_wasm = build_spectest_module();
+        if let Ok(spectest_module) = crate::wasm::decoder::decode(&spectest_wasm) {
+            if let Ok(idx) = store.instantiate(spectest_module, Some(SPECTEST_MODULE)) {
+                let _ = idx;
+                // The Store::instantiate with name already registers exports.
+                // "shared_memory" points to the shared memory (index 1).
+                store.linker().define(
+                    SPECTEST_MODULE,
+                    "shared_memory",
+                    ExternVal::Memory(idx, 1),
+                );
+            }
+        }
+
         Self {
             verbose,
+            store,
             module_definitions: HashMap::new(),
-            instances: HashMap::new(),
-            current: None,
+            current_instance: None,
             anonymous_instances: 0,
-            memory_shares: Vec::new(),
             gc_enabled: false,
             multi_memory_enabled: false,
             reject_multi_table: false,
-            last_invoke_handle: None,
+            last_invoke_idx: None,
         }
     }
 
     pub fn run_file(path: &Path, verbose: bool) -> Result<FileReport> {
         let raw_text = fs::read_to_string(path)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        // Preprocess legacy exception handling syntax if needed
         let text = if path.to_string_lossy().contains("legacy/") {
             preprocess_legacy_eh(&raw_text)
         } else {
@@ -768,7 +778,6 @@ impl WastRunner {
             .map_err(|err| annotate_wast_error(err, path, &text))?;
 
         let mut runner = Self::new(verbose);
-        // Enable proposal features based on file path
         let path_str = path.to_string_lossy();
         if path_str.contains("proposals/gc/") || path_str.contains("proposals/wasm-3.0/") {
             runner.gc_enabled = true;
@@ -804,9 +813,7 @@ impl WastRunner {
                 Ok(DirectiveOutcome::AssertionSkipped(reason)) => {
                     report.total_assertions += 1;
                     report.skipped_assertions += 1;
-                    report
-                        .skipped_reasons
-                        .push(format!("line {line}: {reason}"));
+                    report.skipped_reasons.push(format!("line {line}: {reason}"));
                 }
                 Err(error) => {
                     if error.counts_as_assertion {
@@ -875,10 +882,10 @@ impl WastRunner {
                 Ok(DirectiveOutcome::NonAssertion)
             }
             WastDirective::Register { name, module, .. } => {
-                let handle = self.get_instance_handle(module).map_err(|err| {
+                let idx = self.resolve_instance(module).map_err(|err| {
                     DirectiveError::directive("register", err.message)
                 })?;
-                self.instances.insert(name.to_string(), handle);
+                self.store.register(name, idx);
                 Ok(DirectiveOutcome::NonAssertion)
             }
             WastDirective::Invoke(invoke) => {
@@ -980,6 +987,8 @@ impl WastRunner {
         }
     }
 
+    // ─── Module compilation ─────────────────────────────────────────────
+
     fn module_bytes(&mut self, module: &mut QuoteWat<'_>) -> RunnerResult<(Option<String>, Vec<u8>)> {
         if !is_core_module(module) {
             return Err(RunnerError::new(
@@ -1017,570 +1026,37 @@ impl WastRunner {
         Ok(module)
     }
 
-    fn instantiate_module_bytes(&mut self, name: Option<&str>, bytes: &[u8]) -> RunnerResult<InstanceHandle> {
-        let mut module = self.decode_module(bytes)?;
-        self.inject_imported_globals(&mut module)?;
-        self.fixup_funcref_globals(&mut module)?;
-        // Re-evaluate segment offsets that reference globals (extended-const)
-        self.fixup_segment_offsets(&mut module, bytes);
-        self.inject_imported_memory(&mut module)?;
-        self.inject_imported_tables(&mut module)?;
-        self.ensure_linkable_imports(&module)?;
+    // ─── Instantiation (delegated to Store) ─────────────────────────────
 
-        // Collect info about memory/table imports before creating the instance
-        let memory_sources = self.find_memory_sources(&module);
-        let table_sources = self.find_table_sources(&module);
-
+    fn instantiate_module_bytes(&mut self, name: Option<&str>, bytes: &[u8]) -> RunnerResult<usize> {
+        let module = self.decode_module(bytes)?;
         if name.is_none() {
             self.anonymous_instances += 1;
         }
-        let instance = match WasmInstance::with_class(module, DEFAULT_FUEL, RuntimeClass::BestEffort) {
-            Ok(inst) => inst,
-            Err(err) => {
-                // On instantiation failure (e.g., OOB data/element segments), the spec
-                // requires that segments applied *before* the failure persist in shared
-                // memory/tables.  Apply partial segments to the exporter before returning.
-                // We need the module back; re-decode it cheaply just for segment info.
-                if !memory_sources.is_empty() {
-                    if let Ok(failed_module) = self.decode_module(bytes) {
-                        self.apply_partial_data_segments_to_shared(&failed_module, &memory_sources);
-                    }
-                }
-                if !table_sources.is_empty() {
-                    if let Ok(failed_module) = self.decode_module(bytes) {
-                        self.apply_partial_elem_segments_to_shared(&failed_module, &table_sources);
-                    }
-                }
-                return Err(RunnerError::trap(err));
-            }
-        };
-        let handle = Rc::new(RefCell::new(InstanceRecord {
-            instance,
-        }));
-
-        // Share memory: copy exporter's memory per-index, then re-apply importer's data segments
-        for &(imp_mem_idx, exp_mem_idx, ref src_handle) in &memory_sources {
-            let mut record = handle.borrow_mut();
-            let src = src_handle.borrow();
-            let src_mem_size = src.instance.memory_sizes().get(exp_mem_idx).copied().unwrap_or(0);
-            let rec_mem_size = record.instance.memory_sizes().get(imp_mem_idx).copied().unwrap_or(0);
-            let copy_len = src_mem_size.min(rec_mem_size);
-            if copy_len > 0
-                && imp_mem_idx < record.instance.memory_count()
-                && exp_mem_idx < src.instance.memory_count()
-            {
-                record.instance.memories_mut()[imp_mem_idx][..copy_len]
-                    .copy_from_slice(&src.instance.memories()[exp_mem_idx][..copy_len]);
-            }
-            // If exporter's memory is larger, grow the importer's memory to match
-            if src_mem_size > rec_mem_size
-                && imp_mem_idx < record.instance.memory_count()
-                && exp_mem_idx < src.instance.memory_count()
-            {
-                record.instance.memories_mut()[imp_mem_idx].resize(src_mem_size, 0);
-                record.instance.memories_mut()[imp_mem_idx][rec_mem_size..src_mem_size]
-                    .copy_from_slice(&src.instance.memories()[exp_mem_idx][rec_mem_size..src_mem_size]);
-                record.instance.memory_sizes_mut()[imp_mem_idx] = src_mem_size;
-            }
-            drop(src);
-            // Re-apply the importer's own active data segments that target this memory
-            let rec_mem_size = record.instance.memory_sizes().get(imp_mem_idx).copied().unwrap_or(0);
-            let segs: Vec<(usize, usize, usize)> = record.instance.module().get_data_segments().iter()
-                .filter(|seg| seg.is_active && seg.memory_idx as usize == imp_mem_idx)
-                .map(|seg| (seg.offset as usize, seg.data_offset, seg.data_len))
-                .collect();
-            for (dst_start, src_start, len) in segs {
-                if dst_start.saturating_add(len) <= rec_mem_size
-                    && src_start.saturating_add(len) <= record.instance.module().get_code().len()
-                    && imp_mem_idx < record.instance.memory_count()
-                {
-                    let code_bytes = record.instance.module().get_code()[src_start..src_start + len].to_vec();
-                    record.instance.memories_mut()[imp_mem_idx][dst_start..dst_start + len]
-                        .copy_from_slice(&code_bytes);
-                }
-            }
-            // Copy the result back to the exporter so both share the same state
-            let rec_mem_size = record.instance.memory_sizes().get(imp_mem_idx).copied().unwrap_or(0);
-            let mut src_mut = src_handle.borrow_mut();
-            let src_mem_size = src_mut.instance.memory_sizes().get(exp_mem_idx).copied().unwrap_or(0);
-            if rec_mem_size > src_mem_size && exp_mem_idx < src_mut.instance.memory_count() {
-                src_mut.instance.memories_mut()[exp_mem_idx].resize(rec_mem_size, 0);
-                src_mut.instance.memory_sizes_mut()[exp_mem_idx] = rec_mem_size;
-            }
-            let src_mem_size = src_mut.instance.memory_sizes().get(exp_mem_idx).copied().unwrap_or(0);
-            let copy_back = rec_mem_size.min(src_mem_size);
-            if copy_back > 0
-                && exp_mem_idx < src_mut.instance.memory_count()
-                && imp_mem_idx < record.instance.memory_count()
-            {
-                src_mut.instance.memories_mut()[exp_mem_idx][..copy_back]
-                    .copy_from_slice(&record.instance.memories()[imp_mem_idx][..copy_back]);
-            }
-            // Track memory sharing for later sync
-            self.memory_shares.push((handle.clone(), imp_mem_idx, src_handle.clone(), exp_mem_idx));
+        let idx = self.store.instantiate(module, name)
+            .map_err(|e| RunnerError::trap(e))?;
+        self.current_instance = Some(idx);
+        if name.is_some() {
+            self.last_invoke_idx = Some(idx);
         }
-
-        // Share tables: copy exporter's table entries, then re-apply element segments
-        for (tbl_idx, src_handle) in &table_sources {
-            let tbl_idx = *tbl_idx;
-            let mut record = handle.borrow_mut();
-            let src = src_handle.borrow();
-            // Find the source table index from the export
-            let src_module_name = self.find_table_import_module(record.instance.module(), tbl_idx);
-            let src_tbl_idx = if let Some((mod_name, fld_name)) = &src_module_name {
-                if let Some(sh) = self.instances.get(mod_name.as_str()) {
-                    if Rc::ptr_eq(sh, src_handle) {
-                        exported_table_index(src.instance.module(), fld_name)
-                            .unwrap_or(0) as usize
-                    } else { 0 }
-                } else { 0 }
-            } else { 0 };
-
-            if let Some(src_table) = src.instance.get_table(src_tbl_idx) {
-                if tbl_idx < record.instance.table_count() {
-                    // Resize importer table to match exporter
-                    if record.instance.tables_mut()[tbl_idx].len() < src_table.len() {
-                        record.instance.tables_mut()[tbl_idx].resize(src_table.len(), None);
-                    }
-                    // Copy entries
-                    let copy_len = src_table.len().min(record.instance.tables_mut()[tbl_idx].len());
-                    record.instance.tables_mut()[tbl_idx][..copy_len]
-                        .copy_from_slice(&src_table[..copy_len]);
-                }
-            }
-            drop(src);
-            // Re-apply importer's active element segments for this table.
-            use crate::wasm::decoder::ElemMode;
-            let segs: Vec<_> = record.instance.module().get_element_segments().iter()
-                .filter(|s| s.mode == ElemMode::Active && s.table_idx as usize == tbl_idx)
-                .map(|s| (s.offset as usize, s.func_indices.clone()))
-                .collect();
-
-            // Track which positions are from the importer's element segments
-            let mut importer_positions: std::collections::HashSet<usize> = std::collections::HashSet::new();
-            for (offset, func_indices) in &segs {
-                for (i, &func_idx) in func_indices.iter().enumerate() {
-                    let idx = offset + i;
-                    if idx < record.instance.tables_mut()[tbl_idx].len() {
-                        importer_positions.insert(idx);
-                        record.instance.tables_mut()[tbl_idx][idx] =
-                            if func_idx == u32::MAX { None } else { Some(func_idx) };
-                    }
-                }
-            }
-
-            // Build the exporter's table: resolve importer entries to exporter's space
-            let importer_table = record.instance.get_table(tbl_idx).cloned().unwrap_or_default();
-            drop(record);
-            let mut src_mut = src_handle.borrow_mut();
-            let src_tbl_idx_val = src_tbl_idx;
-
-            // Exporter's table: start from current exporter table, then overlay
-            // resolved importer entries
-            let mut exporter_table = if src_tbl_idx_val < src_mut.instance.table_count() {
-                src_mut.instance.tables_mut()[src_tbl_idx_val].clone()
-            } else {
-                Vec::new()
-            };
-            // Resize if needed
-            if exporter_table.len() < importer_table.len() {
-                exporter_table.resize(importer_table.len(), None);
-            }
-            // For positions from the importer's element segments, resolve to exporter's space
-            for &pos in &importer_positions {
-                if pos < importer_table.len() {
-                    if let Some(func_idx) = importer_table[pos] {
-                        let resolved = resolve_cross_module_function(
-                            src_mut.instance.module_mut(),
-                            &handle,
-                            func_idx,
-                            &self.instances,
-                        );
-                        exporter_table[pos] = Some(resolved);
-                    } else {
-                        exporter_table[pos] = None;
-                    }
-                }
-            }
-
-            // Save exporter table
-            if src_tbl_idx_val < src_mut.instance.table_count() {
-                src_mut.instance.tables_mut()[src_tbl_idx_val] = exporter_table;
-            }
-            drop(src_mut);
-
-            // Importer's table: resolve exporter's entries to importer's space
-            let mut importer_resolved = importer_table.clone();
-            {
-                let mut imp_mut = handle.borrow_mut();
-                for pos in 0..importer_resolved.len() {
-                    if importer_positions.contains(&pos) {
-                        // Already has the importer's own func idx, keep as-is
-                        continue;
-                    }
-                    if let Some(func_idx) = importer_resolved[pos] {
-                        // This is an exporter's func idx, resolve to importer's space
-                        let resolved = resolve_cross_module_function(
-                            imp_mut.instance.module_mut(),
-                            src_handle,
-                            func_idx,
-                            &self.instances,
-                        );
-                        importer_resolved[pos] = Some(resolved);
-                    }
-                }
-                if tbl_idx < imp_mut.instance.table_count() {
-                    imp_mut.instance.tables_mut()[tbl_idx] = importer_resolved;
-                }
-            }
-        }
-
-        let inserted_name = name.map(str::to_string);
-        if let Some(name) = &inserted_name {
-            self.instances.insert(name.clone(), handle.clone());
-        }
-
-        // Detect aliased table imports: if two imports resolve to the same source table,
-        // set table_aliases so runtime redirects one to the other.
-        {
-            let mut record = handle.borrow_mut();
-            let mut tbl_source_map: Vec<(String, String)> = Vec::new(); // (module, field) per import table idx
-            for import in record.instance.module().get_imports() {
-                if !matches!(import.kind, ImportKind::Table(_)) { continue; }
-                let mod_name = bytes_to_string(record.instance.module().get_name(import.module_name_offset, import.module_name_len));
-                let fld_name = bytes_to_string(record.instance.module().get_name(import.field_name_offset, import.field_name_len));
-                tbl_source_map.push((mod_name, fld_name));
-            }
-            // For each pair of table imports, check if they resolve to the same source table index
-            // Two different export names (tab1, tab2) may point to the same table in the source
-            let mut resolved_sources: Vec<Option<(String, u32)>> = Vec::new(); // (module, source_table_idx)
-            for (mod_name, fld_name) in &tbl_source_map {
-                if let Some(src_handle) = self.instances.get(mod_name.as_str()) {
-                    if let Ok(src) = src_handle.try_borrow() {
-                        if let Some(src_tbl_idx) = exported_table_index(src.instance.module(), fld_name) {
-                            resolved_sources.push(Some((mod_name.clone(), src_tbl_idx)));
-                        } else {
-                            resolved_sources.push(None);
-                        }
-                    } else {
-                        resolved_sources.push(None);
-                    }
-                } else {
-                    resolved_sources.push(None);
-                }
-            }
-            for i in 0..resolved_sources.len() {
-                for j in (i+1)..resolved_sources.len() {
-                    if let (Some(a), Some(b)) = (&resolved_sources[i], &resolved_sources[j]) {
-                        if a == b {
-                            if j < record.instance.table_aliases().len() {
-                                record.instance.table_aliases_mut()[j] = Some(i);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Detect aliased global imports: same source global → alias
-        {
-            let mut record = handle.borrow_mut();
-            let mut glob_sources: Vec<Option<(String, u32)>> = Vec::new();
-            for import in record.instance.module().get_imports() {
-                let ImportKind::Global(_, _, _) = import.kind else { continue };
-                let mod_name = bytes_to_string(record.instance.module().get_name(import.module_name_offset, import.module_name_len));
-                let fld_name = bytes_to_string(record.instance.module().get_name(import.field_name_offset, import.field_name_len));
-                if let Some(src_handle) = self.instances.get(&mod_name) {
-                    if let Ok(src) = src_handle.try_borrow() {
-                        if let Some(src_idx) = exported_global_index(src.instance.module(), &fld_name) {
-                            glob_sources.push(Some((mod_name, src_idx)));
-                        } else { glob_sources.push(None); }
-                    } else { glob_sources.push(None); }
-                } else { glob_sources.push(None); }
-            }
-            for i in 0..glob_sources.len() {
-                for j in (i+1)..glob_sources.len() {
-                    if let (Some(a), Some(b)) = (&glob_sources[i], &glob_sources[j]) {
-                        if a == b && j < record.instance.global_aliases().len() {
-                            record.instance.global_aliases_mut()[j] = Some(i);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Detect aliased memory imports: same source memory → alias
-        {
-            let mut record = handle.borrow_mut();
-            let mut mem_sources: Vec<Option<(String, u32)>> = Vec::new();
-            for import in record.instance.module().get_imports() {
-                if !matches!(import.kind, ImportKind::Memory) { continue; }
-                let mod_name = bytes_to_string(record.instance.module().get_name(import.module_name_offset, import.module_name_len));
-                let fld_name = bytes_to_string(record.instance.module().get_name(import.field_name_offset, import.field_name_len));
-                if let Some(src_handle) = self.instances.get(&mod_name) {
-                    if let Ok(src) = src_handle.try_borrow() {
-                        if let Some(src_idx) = exported_memory_index(src.instance.module(), &fld_name) {
-                            mem_sources.push(Some((mod_name, src_idx)));
-                        } else { mem_sources.push(None); }
-                    } else { mem_sources.push(None); }
-                } else { mem_sources.push(None); }
-            }
-            for i in 0..mem_sources.len() {
-                for j in (i+1)..mem_sources.len() {
-                    if let (Some(a), Some(b)) = (&mem_sources[i], &mem_sources[j]) {
-                        if a == b && j < record.instance.memory_aliases().len() {
-                            record.instance.memory_aliases_mut()[j] = Some(i);
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Err(err) = self.run_start(&handle) {
-            if let Some(name) = &inserted_name {
-                self.instances.remove(name);
-            }
-            return Err(err);
-        }
-
-        self.current = Some(handle.clone());
-        Ok(handle)
+        Ok(idx)
     }
 
-    /// Returns Vec of (importer_mem_idx, exporter_mem_idx, handle) for each imported memory.
-    fn find_memory_sources(&self, module: &WasmModule) -> Vec<(usize, usize, InstanceHandle)> {
-        let mut result = Vec::new();
-        let mut mem_idx = 0usize;
-        for import in module.get_imports() {
-            if !matches!(import.kind, ImportKind::Memory) {
-                continue;
-            }
-            let module_name = bytes_to_string(module.get_name(import.module_name_offset, import.module_name_len));
-            let field_name = bytes_to_string(module.get_name(import.field_name_offset, import.field_name_len));
-            if module_name != SPECTEST_MODULE {
-                if let Some(handle) = self.instances.get(&module_name) {
-                    let record = handle.borrow();
-                    if let Some(exp_mem_idx) = exported_memory_index(record.instance.module(), &field_name) {
-                        result.push((mem_idx, exp_mem_idx as usize, handle.clone()));
-                    }
-                }
-            }
-            mem_idx += 1;
-        }
-        result
-    }
+    // ─── Instance resolution ────────────────────────────────────────────
 
-    /// Backward-compat: returns Some if there's at least one memory source (for memory 0).
-    #[allow(dead_code)]
-    fn find_memory_source(&self, module: &WasmModule) -> Option<InstanceHandle> {
-        self.find_memory_sources(module).into_iter().next().map(|(_, _, h)| h)
-    }
-
-    fn find_table_sources(&self, module: &WasmModule) -> Vec<(usize, InstanceHandle)> {
-        let mut result = Vec::new();
-        let mut tbl_idx = 0usize;
-        for import in module.get_imports() {
-            if !matches!(import.kind, ImportKind::Table(_)) {
-                continue;
-            }
-            let module_name = bytes_to_string(module.get_name(import.module_name_offset, import.module_name_len));
-            let _field_name = bytes_to_string(module.get_name(import.field_name_offset, import.field_name_len));
-            if module_name != SPECTEST_MODULE {
-                if let Some(handle) = self.instances.get(&module_name) {
-                    result.push((tbl_idx, handle.clone()));
-                }
-            }
-            tbl_idx += 1;
-        }
-        result
-    }
-
-    /// Apply data segments from a failed module to the shared (exporter) memories.
-    /// Stops at the first OOB segment, matching spec instantiation semantics.
-    fn apply_partial_data_segments_to_shared(
-        &self,
-        module: &WasmModule,
-        memory_sources: &[(usize, usize, InstanceHandle)],
-    ) {
-        for seg in module.get_data_segments() {
-            if !seg.is_active {
-                continue;
-            }
-            let imp_mem_idx = seg.memory_idx as usize;
-            // Find the exporter for this memory index
-            let source = memory_sources.iter().find(|(imp_idx, _, _)| *imp_idx == imp_mem_idx);
-            if let Some((_, exp_mem_idx, src_handle)) = source {
-                let mut src_mut = src_handle.borrow_mut();
-                let mem_size = src_mut.instance.memory_sizes().get(*exp_mem_idx).copied().unwrap_or(0);
-                let dst_start = seg.offset as usize;
-                let len = seg.data_len;
-                // Stop at first OOB segment (the one that caused the trap)
-                if dst_start.saturating_add(len) > mem_size {
-                    break;
-                }
-                let src_start = seg.data_offset;
-                if src_start.saturating_add(len) <= module.get_code().len()
-                    && *exp_mem_idx < src_mut.instance.memory_count()
-                {
-                    src_mut.instance.memories_mut()[*exp_mem_idx][dst_start..dst_start + len]
-                        .copy_from_slice(&module.get_code()[src_start..src_start + len]);
-                }
-            } else {
-                // Non-shared memory - check if OOB
-                let mem_size = if imp_mem_idx < module.get_memories().len() {
-                    module.get_memories()[imp_mem_idx].min_pages as usize * 65536
-                } else { 0 };
-                let dst_start = seg.offset as usize;
-                let len = seg.data_len;
-                if dst_start.saturating_add(len) > mem_size {
-                    break;
-                }
-            }
+    fn resolve_instance(&self, module: Option<Id<'_>>) -> RunnerResult<usize> {
+        match module {
+            Some(name) => self
+                .store
+                .lookup(name.name())
+                .ok_or_else(|| RunnerError::new("link", format!("unknown instance `{}`", name.name()))),
+            None => self
+                .current_instance
+                .ok_or_else(|| RunnerError::new("link", "no current instance available")),
         }
     }
 
-    /// Apply element segments from a failed module to the shared (exporter) tables.
-    /// Stops at the first OOB segment, matching spec instantiation semantics.
-    /// Resolves cross-module function references so the exporter can call them.
-    fn apply_partial_elem_segments_to_shared(&self, module: &WasmModule, table_sources: &[(usize, InstanceHandle)]) {
-        use crate::wasm::decoder::ElemMode;
-        for (tbl_idx, src_handle) in table_sources {
-            let mut src_mut = src_handle.borrow_mut();
-            // Find the exporter's table index
-            let src_module_name = self.find_table_import_module(module, *tbl_idx);
-            let src_tbl_idx = if let Some((mod_name, fld_name)) = &src_module_name {
-                if let Some(sh) = self.instances.get(mod_name.as_str()) {
-                    if Rc::ptr_eq(sh, src_handle) {
-                        exported_table_index(src_mut.instance.module(), fld_name)
-                            .unwrap_or(0) as usize
-                    } else { 0 }
-                } else { 0 }
-            } else { 0 };
-
-            // First resolve all function indices, then apply to the table
-            let mut resolved_segs: Vec<(usize, Vec<Option<u32>>)> = Vec::new();
-            for seg in module.get_element_segments() {
-                if seg.mode != ElemMode::Active || seg.table_idx as usize != *tbl_idx {
-                    continue;
-                }
-                let offset = seg.offset as usize;
-                let count = seg.func_indices.len();
-                let tbl_len = src_mut.instance.get_table(src_tbl_idx).map(|t| t.len()).unwrap_or(0);
-                if offset.saturating_add(count) > tbl_len {
-                    break; // OOB segment: stop here
-                }
-                let mut resolved = Vec::with_capacity(count);
-                for &func_idx in &seg.func_indices {
-                    if func_idx == u32::MAX {
-                        resolved.push(None);
-                    } else {
-                        let r = copy_function_from_module(
-                            src_mut.instance.module_mut(),
-                            module,
-                            func_idx,
-                        );
-                        resolved.push(Some(r));
-                    }
-                }
-                resolved_segs.push((offset, resolved));
-            }
-            // Apply resolved segments to the table
-            if let Some(tbl) = src_mut.instance.get_table_mut(src_tbl_idx) {
-                for (offset, entries) in &resolved_segs {
-                    for (i, entry) in entries.iter().enumerate() {
-                        tbl[offset + i] = *entry;
-                    }
-                }
-            }
-        }
-    }
-
-    /// Sync shared memory between all instances that share it.
-    /// After any call that might do memory.grow, both sides need to see the same memory.
-    fn sync_shared_memory(&self) {
-        for (importer, imp_mem_idx, exporter, exp_mem_idx) in &self.memory_shares {
-            if Rc::ptr_eq(importer, exporter) {
-                continue;
-            }
-            let imp_mi = *imp_mem_idx;
-            let exp_mi = *exp_mem_idx;
-            // Find the larger memory and sync to the smaller
-            let (imp_size, exp_size) = {
-                let imp = importer.borrow();
-                let exp = exporter.borrow();
-                let is = imp.instance.memory_sizes().get(imp_mi).copied().unwrap_or(0);
-                let es = exp.instance.memory_sizes().get(exp_mi).copied().unwrap_or(0);
-                (is, es)
-            };
-            if imp_size > exp_size {
-                let imp = importer.borrow();
-                let mut exp = exporter.borrow_mut();
-                if exp_mi < exp.instance.memory_count() && imp_mi < imp.instance.memory_count() {
-                    exp.instance.memories_mut()[exp_mi].resize(imp_size, 0);
-                    exp.instance.memories_mut()[exp_mi][..imp_size].copy_from_slice(&imp.instance.memories()[imp_mi][..imp_size]);
-                    exp.instance.memory_sizes_mut()[exp_mi] = imp_size;
-                }
-            } else if exp_size > imp_size {
-                let exp = exporter.borrow();
-                let mut imp = importer.borrow_mut();
-                if imp_mi < imp.instance.memory_count() && exp_mi < exp.instance.memory_count() {
-                    imp.instance.memories_mut()[imp_mi].resize(exp_size, 0);
-                    imp.instance.memories_mut()[imp_mi][..exp_size].copy_from_slice(&exp.instance.memories()[exp_mi][..exp_size]);
-                    imp.instance.memory_sizes_mut()[imp_mi] = exp_size;
-                }
-            } else if imp_size == exp_size && imp_size > 0 {
-                let imp = importer.borrow();
-                let mut exp = exporter.borrow_mut();
-                if exp_mi < exp.instance.memory_count() && imp_mi < imp.instance.memory_count() {
-                    exp.instance.memories_mut()[exp_mi][..imp_size].copy_from_slice(&imp.instance.memories()[imp_mi][..imp_size]);
-                }
-            }
-        }
-    }
-
-    fn find_table_import_module(&self, module: &WasmModule, target_tbl_idx: usize) -> Option<(String, String)> {
-        let mut tbl_idx = 0usize;
-        for import in module.get_imports() {
-            if !matches!(import.kind, ImportKind::Table(_)) {
-                continue;
-            }
-            if tbl_idx == target_tbl_idx {
-                let module_name = bytes_to_string(module.get_name(import.module_name_offset, import.module_name_len));
-                let field_name = bytes_to_string(module.get_name(import.field_name_offset, import.field_name_len));
-                return Some((module_name, field_name));
-            }
-            tbl_idx += 1;
-        }
-        None
-    }
-
-    fn run_start(&mut self, handle: &InstanceHandle) -> RunnerResult<()> {
-        let mut record = handle.try_borrow_mut().map_err(|_| {
-            RunnerError::new("link", "re-entrant instance execution is not supported")
-        })?;
-        record.instance.reset_stack_ptr();
-        let mut result = record.instance.run_start();
-        loop {
-            match result {
-                ExecResult::Ok | ExecResult::Returned(_) => return Ok(()),
-                ExecResult::OutOfFuel => {
-                    return Err(RunnerError::new("trap", "out of fuel while running start"));
-                }
-                ExecResult::Trap(err) => return Err(RunnerError::trap(err)),
-                ExecResult::Exception(_tag_idx, _values) => {
-                    return Err(RunnerError::new("trap", "uncaught exception in start function"));
-                }
-                ExecResult::HostCall(import_idx, args, arg_count) => {
-                    let ret = self.dispatch_host_call(
-                        &mut record.instance,
-                        import_idx,
-                        &args[..arg_count as usize],
-                    )?;
-                    result = record.instance.resume(ret);
-                }
-            }
-        }
-    }
+    // ─── Execution ──────────────────────────────────────────────────────
 
     fn execute(&mut self, exec: WastExecute<'_>) -> RunnerResult<Vec<Value>> {
         match exec {
@@ -1603,221 +1079,69 @@ impl WastRunner {
     }
 
     fn invoke(&mut self, invoke: wast::WastInvoke<'_>) -> RunnerResult<Vec<Value>> {
-        let handle = self.get_instance_handle(invoke.module)?;
-        self.last_invoke_handle = Some(handle.clone());
+        let idx = self.resolve_instance(invoke.module)?;
+        self.last_invoke_idx = Some(idx);
         let args = self.values_from_args(&invoke.args)?;
-        // Allocate externref args on the GC heap so they're properly typed
-        let args = args
-            .into_iter()
-            .enumerate()
-            .map(|(_i, v)| match v {
-                Value::I32(n) if n >= 0 && self.gc_enabled => {
-                    // Keep placeholder ref values as-is here; precise externref handling
-                    // happens below once we still have access to the original wast args.
-                    v
-                }
-                _ => v,
-            })
-            .collect::<Vec<_>>();
-        // Allocate externref values on GC heap for properly-typed arguments
-        let args = self.allocate_extern_args(&handle, &invoke.args, args)?;
-        let func_idx = {
-            let record = handle.borrow();
-            record
-                .instance
-                .module()
-                .find_export_func(invoke.name.as_bytes())
-                .ok_or_else(|| {
-                    RunnerError::new(
-                        "link",
-                        format!("missing exported function `{}`", invoke.name),
-                    )
-                })?
-        };
-        let result = self.execute_call(&handle, func_idx, &args);
-        self.sync_shared_memory();
-        // Sync mutable globals back to source instances, then re-read
-        // This ensures aliased imports (same source global under different names) stay in sync
-        self.sync_globals_back(&handle);
-        self.sync_imported_globals(&handle);
-        // Note: table aliasing (wasm-3.0/instance.wast) requires runtime-level
-        // shared table backing which is not yet implemented.
-        result
+
+        // Allocate externref args on the GC heap
+        let args = self.allocate_extern_args(idx, &invoke.args, args)?;
+
+        let result = self.store.call(idx, invoke.name, &args);
+        self.collect_results(idx, result)
     }
 
-    /// Allocate externref arguments on the GC heap as Externalized objects
-    fn allocate_extern_args(&self, handle: &InstanceHandle, wast_args: &[wast::WastArg<'_>], mut args: Vec<Value>) -> RunnerResult<Vec<Value>> {
+    fn collect_results(&self, idx: usize, result: ExecResult) -> RunnerResult<Vec<Value>> {
+        match result {
+            ExecResult::Ok | ExecResult::Returned(_) => {
+                // Read all return values from the stack (Store resets stack_ptr
+                // before the call, so stack_slice contains exactly the returns).
+                if let Some(inst) = self.store.instance(idx) {
+                    Ok(inst.stack_slice().to_vec())
+                } else {
+                    Ok(vec![])
+                }
+            }
+            ExecResult::Trap(err) => Err(RunnerError::trap(err)),
+            ExecResult::OutOfFuel => Err(RunnerError::new("trap", "out of fuel")),
+            ExecResult::Exception(tag, vals) => Err(RunnerError::exception(tag, vals)),
+            ExecResult::HostCall(..) => Err(RunnerError::new("trap", "unresolved host call")),
+        }
+    }
+
+    fn get_global(&mut self, module: Option<Id<'_>>, global_name: &str) -> RunnerResult<Value> {
+        let idx = self.resolve_instance(module)?;
+        self.store.get_global(idx, global_name).ok_or_else(|| {
+            RunnerError::new("link", format!("missing exported global `{global_name}`"))
+        })
+    }
+
+    // ─── Externref allocation ───────────────────────────────────────────
+
+    fn allocate_extern_args(&mut self, idx: usize, wast_args: &[wast::WastArg<'_>], mut args: Vec<Value>) -> RunnerResult<Vec<Value>> {
         use crate::wasm::runtime::GcObject;
         if !self.gc_enabled {
             return Ok(args);
         }
-        let mut record = handle.borrow_mut();
-        for (i, wast_arg) in wast_args.iter().enumerate() {
-            if let wast::WastArg::Core(core_arg) = wast_arg {
-                match core_arg {
-                    WastArgCore::RefExtern(_) | WastArgCore::RefHost(_) => {
-                        if i < args.len() && !matches!(args[i], Value::NullRef) {
-                            let heap_idx = record.instance.gc_heap().len() as u32;
-                            record.instance.gc_heap_mut().push(GcObject::Externalized { value: args[i] });
-                            args[i] = Value::GcRef(heap_idx);
+        if let Some(inst) = self.store.instance_mut(idx) {
+            for (i, wast_arg) in wast_args.iter().enumerate() {
+                if let wast::WastArg::Core(core_arg) = wast_arg {
+                    match core_arg {
+                        WastArgCore::RefExtern(_) | WastArgCore::RefHost(_) => {
+                            if i < args.len() && !matches!(args[i], Value::NullRef) {
+                                let heap_idx = inst.gc_heap().len() as u32;
+                                inst.gc_heap_mut().push(GcObject::Externalized { value: args[i] });
+                                args[i] = Value::GcRef(heap_idx);
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
         }
         Ok(args)
     }
 
-    fn execute_call(&mut self, handle: &InstanceHandle, func_idx: u32, args: &[Value]) -> RunnerResult<Vec<Value>> {
-        let mut record = handle.try_borrow_mut().map_err(|_| {
-            RunnerError::new("link", "re-entrant instance execution is not supported")
-        })?;
-        record.instance.reset_stack_ptr();
-        let mut result = record.instance.call_func(func_idx, args);
-        loop {
-            match result {
-                ExecResult::Ok | ExecResult::Returned(_) => {
-                    return Ok(record.instance.stack_slice().to_vec());
-                }
-                ExecResult::OutOfFuel => return Err(RunnerError::new("trap", "out of fuel")),
-                ExecResult::Trap(err) => return Err(RunnerError::trap(err)),
-                ExecResult::Exception(tag_idx, values) => {
-                    return Err(RunnerError::exception(tag_idx, values));
-                }
-                ExecResult::HostCall(import_idx, values, arg_count) => {
-                    match self.dispatch_host_call_ex(
-                        &mut record.instance,
-                        import_idx,
-                        &values[..arg_count as usize],
-                    ) {
-                        Ok(ret) => {
-                            result = record.instance.resume(ret);
-                        }
-                        Err(err) => {
-                            if let Some((tag_idx, exc_values)) = err.exception {
-                                // Cross-module exception: propagate to caller's try_table
-                                // tag_idx is already mapped to caller's tag space
-                                result = record.instance.resume_with_exception(tag_idx, exc_values);
-                            } else {
-                                return Err(err);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn sync_imported_globals(&self, handle: &InstanceHandle) {
-        let mut record = handle.borrow_mut();
-        let num_global_imports = record.instance.module().get_imports().iter()
-            .filter(|i| matches!(i.kind, ImportKind::Global(_, _, _)))
-            .count();
-
-        // Collect import info first to avoid borrow conflict
-        let global_imports: Vec<(usize, bool, String, String)> = {
-            let mut global_idx = 0usize;
-            let mut result = Vec::new();
-            for import in record.instance.module().get_imports() {
-                let ImportKind::Global(_, mutable, _) = import.kind else {
-                    continue;
-                };
-                let module_name = bytes_to_string(record.instance.module().get_name(import.module_name_offset, import.module_name_len));
-                let field_name = bytes_to_string(record.instance.module().get_name(import.field_name_offset, import.field_name_len));
-                result.push((global_idx, mutable, module_name, field_name));
-                global_idx += 1;
-            }
-            result
-        };
-        for (global_idx, mutable, module_name, field_name) in &global_imports {
-            if !mutable {
-                continue;
-            }
-
-            if *module_name != SPECTEST_MODULE {
-                if let Some(src_handle) = self.instances.get(module_name.as_str()) {
-                    if !Rc::ptr_eq(src_handle, handle) {
-                        if let Ok(src) = src_handle.try_borrow() {
-                            if let Some(src_idx) = exported_global_index(src.instance.module(), field_name) {
-                                if let Some(&val) = src.instance.globals().get(src_idx as usize) {
-                                    if *global_idx < record.instance.globals().len() {
-                                        record.instance.globals_mut()[*global_idx] = val;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let _ = num_global_imports;
-    }
-
-    fn sync_globals_back(&self, handle: &InstanceHandle) {
-        let record = handle.borrow();
-        let mut global_idx = 0usize;
-        for import in record.instance.module().get_imports() {
-            let ImportKind::Global(_, mutable, _) = import.kind else {
-                continue;
-            };
-            if !mutable {
-                global_idx += 1;
-                continue;
-            }
-            let module_name = bytes_to_string(record.instance.module().get_name(import.module_name_offset, import.module_name_len));
-            let field_name = bytes_to_string(record.instance.module().get_name(import.field_name_offset, import.field_name_len));
-
-            if module_name != SPECTEST_MODULE {
-                if let Some(src_handle) = self.instances.get(&module_name) {
-                    if !Rc::ptr_eq(src_handle, handle) {
-                        if let Some(val) = record.instance.globals().get(global_idx).copied() {
-                            drop(record);
-                            if let Ok(mut src) = src_handle.try_borrow_mut() {
-                                if let Some(src_idx) = exported_global_index(src.instance.module(), &field_name) {
-                                    if let Some(slot) = src.instance.globals_mut().get_mut(src_idx as usize) {
-                                        *slot = val;
-                                    }
-                                }
-                            }
-                            // Since we dropped record, we can't continue the loop safely
-                            return;
-                        }
-                    }
-                }
-            }
-            global_idx += 1;
-        }
-    }
-
-    fn get_global(&self, module: Option<Id<'_>>, global_name: &str) -> RunnerResult<Value> {
-        let handle = self.get_instance_handle(module)?;
-        self.sync_imported_globals(&handle);
-        let record = handle.borrow();
-        let idx = exported_global_index(record.instance.module(), global_name).ok_or_else(|| {
-            RunnerError::new("link", format!("missing exported global `{global_name}`"))
-        })?;
-        record
-            .instance
-            .globals()
-            .get(idx as usize)
-            .copied()
-            .ok_or_else(|| RunnerError::new("link", "global index out of bounds"))
-    }
-
-    fn get_instance_handle(&self, module: Option<Id<'_>>) -> RunnerResult<InstanceHandle> {
-        match module {
-            Some(name) => self
-                .instances
-                .get(name.name())
-                .cloned()
-                .ok_or_else(|| RunnerError::new("link", format!("unknown instance `{}`", name.name()))),
-            None => self
-                .current
-                .clone()
-                .ok_or_else(|| RunnerError::new("link", "no current instance available")),
-        }
-    }
+    // ─── Value conversion ───────────────────────────────────────────────
 
     fn values_from_args(&self, args: &[wast::WastArg<'_>]) -> RunnerResult<Vec<Value>> {
         let mut values = Vec::with_capacity(args.len());
@@ -1848,866 +1172,7 @@ impl WastRunner {
         }
     }
 
-    fn inject_imported_globals(&self, module: &mut WasmModule) -> RunnerResult<()> {
-        // Resolve global import values from the instance registry
-        let mut resolved = Vec::new();
-        for import in module.get_imports() {
-            let ImportKind::Global(val_type_byte, mutable, _) = import.kind else {
-                continue;
-            };
-            let module_name = bytes_to_string(module.get_name(import.module_name_offset, import.module_name_len));
-            let field_name = bytes_to_string(module.get_name(import.field_name_offset, import.field_name_len));
-            let value = if module_name == SPECTEST_MODULE {
-                spectest_global(&field_name).ok_or_else(|| {
-                    RunnerError::new(
-                        "link",
-                        format!("unknown spectest global `{field_name}`"),
-                    )
-                })?
-            } else {
-                let handle = self.instances.get(&module_name).ok_or_else(|| {
-                    RunnerError::new(
-                        "link",
-                        format!("unknown import module `{module_name}` for global `{field_name}`"),
-                    )
-                })?;
-                let record = handle.borrow();
-                let idx = exported_global_index(record.instance.module(), &field_name).ok_or_else(|| {
-                    RunnerError::new(
-                        "link",
-                        format!("module `{module_name}` does not export global `{field_name}`"),
-                    )
-                })?;
-                record
-                    .instance
-                    .globals()
-                    .get(idx as usize)
-                    .copied()
-                    .ok_or_else(|| RunnerError::new("link", "global export index out of bounds"))?
-            };
-            let val_type = decode_valtype_byte(val_type_byte).ok_or_else(|| {
-                RunnerError::new("link", format!("unsupported imported global type 0x{val_type_byte:02x}"))
-            })?;
-            if !value_matches_type(value, val_type) {
-                return Err(RunnerError::new(
-                    "link",
-                    format!(
-                        "imported global `{module_name}::{field_name}` type mismatch; expected {:?}, got {:?}",
-                        val_type, value
-                    ),
-                ));
-            }
-            resolved.push(ResolvedGlobal { val_type, mutable, value });
-        }
-
-        // Apply resolved globals using the engine
-        store::apply_imported_globals(module, resolved)
-            .map_err(|msg| RunnerError::new("link", msg))?;
-        Ok(())
-    }
-
-    /// For funcref globals imported from other modules, the global's value is a
-    /// function index in the *source* module. Copy the function into the current
-    /// module and update both the global value and any element segments that
-    /// reference it via global.get.
-    fn fixup_funcref_globals(&self, module: &mut WasmModule) -> RunnerResult<()> {
-        // Collect funcref global imports: (global_idx, source_module_name, func_idx_in_source)
-        let mut funcref_fixups: Vec<(usize, String, u32)> = Vec::new();
-        let mut global_idx = 0usize;
-        for import in module.get_imports() {
-            if let ImportKind::Global(vt_byte, _, _) = import.kind {
-                // funcref = 0x70, externref = 0x6F
-                if vt_byte == 0x70 {
-                    let module_name = bytes_to_string(module.get_name(
-                        import.module_name_offset,
-                        import.module_name_len,
-                    ));
-                    if module_name != SPECTEST_MODULE {
-                        // The global value is the function index in the source module
-                        if global_idx < module.get_globals().len() {
-                            let func_idx = match module.get_globals()[global_idx].init_value {
-                                Value::I32(v) if v >= 0 => v as u32,
-                                _ => { global_idx += 1; continue; }
-                            };
-                            funcref_fixups.push((global_idx, module_name.clone(), func_idx));
-                        }
-                    }
-                }
-                global_idx += 1;
-            }
-        }
-
-        // Process each fixup: copy the function and update indices
-        for (gidx, module_name, source_func_idx) in funcref_fixups {
-            if let Some(handle) = self.instances.get(&module_name) {
-                let new_idx = resolve_cross_module_function(module, handle, source_func_idx, &self.instances);
-                // Update the global's value to point to the copied function
-                if gidx < module.get_globals().len() {
-                    module.get_globals_mut()[gidx].init_value = Value::I32(new_idx as i32);
-                }
-                // Update element segments that reference this global
-                for seg in module.get_element_segments_mut() {
-                    for (i, info) in seg.item_expr_infos.iter().enumerate() {
-                        if let Some(ref_idx) = info.global_ref {
-                            if ref_idx as usize == gidx {
-                                // This element was initialized from global.get gidx
-                                if i < seg.func_indices.len() {
-                                    seg.func_indices[i] = new_idx;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Re-evaluate element/data segment offsets that reference globals.
-    /// After inject_imported_globals, the globals have actual values, so we can
-    /// re-evaluate extended-const offset expressions that use global.get.
-    fn fixup_segment_offsets(&self, module: &mut WasmModule, original_bytes: &[u8]) {
-        store::fixup_segment_offsets(module, original_bytes);
-    }
-
-    fn inject_imported_memory(&self, module: &mut WasmModule) -> RunnerResult<()> {
-        // Resolve memory sizes from the instance registry
-        let mut resolved = Vec::new();
-        let mut mem_idx = 0usize;
-        for import in module.get_imports() {
-            if !matches!(import.kind, ImportKind::Memory) {
-                continue;
-            }
-            let module_name = bytes_to_string(module.get_name(import.module_name_offset, import.module_name_len));
-            let field_name = bytes_to_string(module.get_name(import.field_name_offset, import.field_name_len));
-
-            let (actual_min_pages, actual_max_pages) = if module_name == SPECTEST_MODULE && field_name == "memory" {
-                // spectest memory: min=1, max=2
-                (1u32, Some(2u32))
-            } else if let Some(handle) = self.instances.get(&module_name) {
-                let record = handle.borrow();
-                let exp_mem_idx = exported_memory_index(record.instance.module(), &field_name)
-                    .unwrap_or(0) as usize;
-                let mem_size = record.instance.memory_sizes().get(exp_mem_idx).copied().unwrap_or(0);
-                let exp_page_size = if exp_mem_idx < record.instance.module().get_memories().len() {
-                    match record.instance.module().get_memories()[exp_mem_idx].page_size_log2 {
-                        Some(log2) => 1usize << log2,
-                        None => 65536,
-                    }
-                } else { 65536 };
-                let actual_pages = if exp_page_size > 0 { (mem_size / exp_page_size) as u32 } else { 0 };
-                let actual_max = if exp_mem_idx < record.instance.module().get_memories().len() {
-                    let mdef = &record.instance.module().get_memories()[exp_mem_idx];
-                    if mdef.has_max { Some(mdef.max_pages) } else { None }
-                } else if record.instance.module().has_memory_max() {
-                    Some(record.instance.module().memory_max_pages())
-                } else {
-                    None
-                };
-                (actual_pages, actual_max)
-            } else {
-                mem_idx += 1;
-                continue;
-            };
-
-            resolved.push(ResolvedMemory {
-                mem_idx,
-                actual_min_pages,
-                actual_max_pages,
-            });
-            mem_idx += 1;
-        }
-
-        store::apply_imported_memories(module, &resolved);
-        Ok(())
-    }
-
-    fn inject_imported_tables(&self, module: &mut WasmModule) -> RunnerResult<()> {
-        // Resolve table sizes from the instance registry
-        let mut resolved = Vec::new();
-        let mut table_idx = 0usize;
-        for import in module.get_imports() {
-            if !matches!(import.kind, ImportKind::Table(_)) {
-                continue;
-            }
-            let module_name = bytes_to_string(module.get_name(import.module_name_offset, import.module_name_len));
-            let field_name = bytes_to_string(module.get_name(import.field_name_offset, import.field_name_len));
-
-            let actual_min = if module_name == SPECTEST_MODULE && field_name == "table" {
-                10u32
-            } else if let Some(handle) = self.instances.get(&module_name) {
-                let record = handle.borrow();
-                let export_tbl_idx = exported_table_index(record.instance.module(), &field_name)
-                    .unwrap_or(0) as usize;
-                record.instance.get_table(export_tbl_idx)
-                    .map(|t| t.len() as u32)
-                    .unwrap_or(0)
-            } else {
-                table_idx += 1;
-                continue;
-            };
-
-            resolved.push(ResolvedTable { table_idx, actual_min });
-            table_idx += 1;
-        }
-
-        store::apply_imported_tables(module, &resolved);
-        Ok(())
-    }
-
-    fn ensure_linkable_imports(&self, module: &WasmModule) -> RunnerResult<()> {
-        let mut func_idx = 0u32;
-        let mut mem_import_idx = 0usize;
-        for import in module.get_imports() {
-            let module_name = bytes_to_string(module.get_name(import.module_name_offset, import.module_name_len));
-            let field_name = bytes_to_string(module.get_name(import.field_name_offset, import.field_name_len));
-
-            match import.kind {
-                ImportKind::Func(_) => {
-                    self.validate_func_import(module, &module_name, &field_name, func_idx)?;
-                    func_idx = func_idx.saturating_add(1);
-                }
-                ImportKind::Table(_) => {
-                    self.validate_table_import(module, &module_name, &field_name, import)?;
-                }
-                ImportKind::Memory => {
-                    self.validate_memory_import(module, &module_name, &field_name, mem_import_idx)?;
-                    mem_import_idx += 1;
-                }
-                ImportKind::Global(val_type_byte, mutable, heap_type) => {
-                    self.validate_global_import(&module_name, &field_name, val_type_byte, mutable, heap_type)?;
-                }
-                ImportKind::Tag(type_idx) => {
-                    // Tag imports: validate that the source module exports a compatible tag
-                    if module_name == SPECTEST_MODULE {
-                        // spectest module doesn't export any tags
-                        return Err(RunnerError::new(
-                            "link",
-                            format!("unknown import: spectest does not export tag `{field_name}`"),
-                        ));
-                    }
-                    let handle = self.instances.get(&module_name).ok_or_else(|| {
-                        RunnerError::new("link", format!("unknown import: module `{module_name}` tag `{field_name}`"))
-                    })?;
-                    let record = handle.borrow();
-                    // Check that the export exists and is a tag
-                    let has_tag_export = record.instance.module().get_exports().iter().any(|e| {
-                        record.instance.module().get_name(e.name_offset, e.name_len) == field_name.as_bytes()
-                            && matches!(e.kind, ExportKind::Tag(_))
-                    });
-                    if !has_tag_export {
-                        // Check if it exists as another kind
-                        let has_any = record.instance.module().get_exports().iter().any(|e| {
-                            record.instance.module().get_name(e.name_offset, e.name_len) == field_name.as_bytes()
-                        });
-                        if has_any {
-                            return Err(RunnerError::new(
-                                "link",
-                                format!("incompatible import type for `{module_name}::{field_name}`"),
-                            ));
-                        }
-                        return Err(RunnerError::new(
-                            "link",
-                            format!("unknown import: module `{module_name}` does not export tag `{field_name}`"),
-                        ));
-                    }
-                    // Validate tag type compatibility
-                    if let Some(exp_tag_idx) = record.instance.module().get_exports().iter()
-                        .filter(|e| {
-                            record.instance.module().get_name(e.name_offset, e.name_len) == field_name.as_bytes()
-                                && matches!(e.kind, ExportKind::Tag(_))
-                        })
-                        .map(|e| if let ExportKind::Tag(idx) = e.kind { idx } else { 0 })
-                        .next()
-                    {
-                        // Map tag index to type index
-                        let exp_type_idx = record.instance.module().get_tag_types()
-                            .get(exp_tag_idx as usize)
-                            .copied();
-                        if let Some(exp_ti) = exp_type_idx {
-                            // Use rec-group-aware type equivalence check
-                            if !type_indices_equivalent(module, type_idx, record.instance.module(), exp_ti) {
-                                return Err(RunnerError::new(
-                                    "link",
-                                    format!("incompatible import type for tag `{module_name}::{field_name}`"),
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_func_import(
-        &self,
-        module: &WasmModule,
-        module_name: &str,
-        field_name: &str,
-        func_idx: u32,
-    ) -> RunnerResult<()> {
-        let signature = function_type(module, func_idx).ok_or_else(|| {
-            RunnerError::new("link", format!("missing function type for import `{module_name}::{field_name}`"))
-        })?;
-
-        if signature.result_count > 1 {
-            return Err(RunnerError::new(
-                "link",
-                format!(
-                    "imported function `{module_name}::{field_name}` uses {} results; wasbi host-call ABI supports at most one",
-                    signature.result_count
-                ),
-            ));
-        }
-
-        if module_name == "wasbi" {
-            let host_func = crate::wasm::host::resolve_import(module, func_idx);
-            if matches!(host_func, crate::wasm::host::HostFunc::Unknown) {
-                return Err(RunnerError::new(
-                    "link",
-                    format!("unknown wasbi host function `{field_name}`"),
-                ));
-            }
-        } else if module_name == SPECTEST_MODULE {
-            ensure_spectest_function(field_name)?;
-            // Also validate signature against known spectest function signatures
-            validate_spectest_func_signature(field_name, signature)?;
-        } else if let Some(handle) = self.instances.get(module_name) {
-            let record = handle.borrow();
-            let target_idx = record
-                .instance
-                .module()
-                .find_export_func(field_name.as_bytes())
-                .ok_or_else(|| {
-                    RunnerError::new(
-                        "link",
-                        format!("module `{module_name}` does not export function `{field_name}`"),
-                    )
-                })?;
-            // Check type compatibility using rec-group-aware type comparison.
-            // For function imports, the exported function's type must be a subtype of
-            // or equivalent to the imported type. As a simplification, we check:
-            // 1. Rec-group equivalence (strict, handles rec group tests)
-            // 2. If either type is in a non-trivial rec group (size > 1), require strict equivalence
-            // 3. Otherwise, allow structural matching (handles subtyping cases)
-            let import_type_idx = function_type_idx(module, func_idx);
-            let target_type_idx = function_type_idx(record.instance.module(), target_idx);
-            let target_ty = function_type(record.instance.module(), target_idx).ok_or_else(|| {
-                RunnerError::new(
-                    "link",
-                    format!("missing function type for `{module_name}::{field_name}`"),
-                )
-            })?;
-            let compatible = if let (Some(it), Some(tt)) = (import_type_idx, target_type_idx) {
-                // Check equivalence or subtype: export type must be a subtype of import type
-                cross_module_type_subtype(
-                    record.instance.module(), tt, // export (actual) type
-                    module, it,                   // import (expected) type
-                )
-            } else {
-                func_types_match(signature, target_ty)
-            };
-            if !compatible {
-                return Err(RunnerError::new(
-                    "link",
-                    format!(
-                        "incompatible import type for function `{module_name}::{field_name}`",
-                    ),
-                ));
-            }
-        } else {
-            return Err(RunnerError::new(
-                "link",
-                format!("unknown import: module `{module_name}` function `{field_name}`"),
-            ));
-        }
-        Ok(())
-    }
-
-    fn validate_table_import(
-        &self,
-        _module: &WasmModule,
-        module_name: &str,
-        field_name: &str,
-        import: &crate::wasm::decoder::ImportDef,
-    ) -> RunnerResult<()> {
-        // Find the table definition for this import from the importing module's table section
-        // The import's table limits are encoded in the module's tables list
-        let import_table_idx = self.count_table_imports_before(_module, import);
-        let import_table = _module.get_tables().get(import_table_idx);
-
-        if module_name == SPECTEST_MODULE {
-            // spectest table: min=10, max=20, funcref
-            // spectest table64: min=10, max=20, funcref (table64)
-            if field_name != "table" && field_name != "table64" {
-                return Err(RunnerError::new(
-                    "link",
-                    format!("unknown import: spectest does not export table `{field_name}`"),
-                ));
-            }
-            if let Some(tbl) = import_table {
-                // spectest table has min=10, max=20
-                if tbl.min > 10 {
-                    return Err(RunnerError::new(
-                        "link",
-                        format!("incompatible import type for table `{module_name}::{field_name}`: requested min {} > available 10", tbl.min),
-                    ));
-                }
-                if let Some(import_max) = tbl.max {
-                    // spectest table has max=20; import max must be >= actual max
-                    if import_max < 20 {
-                        return Err(RunnerError::new(
-                            "link",
-                            format!("incompatible import type for table `{module_name}::{field_name}`: requested max {} < available 20", import_max),
-                        ));
-                    }
-                }
-            }
-            return Ok(());
-        }
-
-        if let Some(handle) = self.instances.get(module_name) {
-            let record = handle.borrow();
-            // Find the exported table
-            let export_table_idx = exported_table_index(record.instance.module(), field_name);
-            if export_table_idx.is_none() {
-                // Check if the name exists but as a different kind
-                let has_any = record.instance.module().get_exports().iter().any(|e| {
-                    record.instance.module().get_name(e.name_offset, e.name_len) == field_name.as_bytes()
-                });
-                if has_any {
-                    return Err(RunnerError::new(
-                        "link",
-                        format!("incompatible import type for `{module_name}::{field_name}`: not a table export"),
-                    ));
-                }
-                return Err(RunnerError::new(
-                    "link",
-                    format!("unknown import: module `{module_name}` does not export table `{field_name}`"),
-                ));
-            }
-            let export_idx = export_table_idx.unwrap() as usize;
-            let export_table = record.instance.module().get_tables().get(export_idx);
-            let actual_size = record.instance.get_table(export_idx).map(|t| t.len() as u32).unwrap_or(0);
-
-            if let (Some(imp_tbl), Some(exp_tbl)) = (import_table, export_table) {
-                // Check element type compatibility
-                if imp_tbl.elem_type != exp_tbl.elem_type {
-                    return Err(RunnerError::new(
-                        "link",
-                        format!("incompatible import type for table `{module_name}::{field_name}`: element type mismatch"),
-                    ));
-                }
-                // Check table index type compatibility (table32 vs table64)
-                if imp_tbl.is_table64 != exp_tbl.is_table64 {
-                    return Err(RunnerError::new(
-                        "link",
-                        format!("incompatible import type for table `{module_name}::{field_name}`: index type mismatch"),
-                    ));
-                }
-                // Import min must be <= actual current size (or export min)
-                let available_min = actual_size.max(exp_tbl.min);
-                if imp_tbl.min > available_min {
-                    return Err(RunnerError::new(
-                        "link",
-                        format!("incompatible import type for table `{module_name}::{field_name}`"),
-                    ));
-                }
-                // If import specifies max, export must also have max, and export max <= import max
-                if let Some(import_max) = imp_tbl.max {
-                    match exp_tbl.max {
-                        None => {
-                            return Err(RunnerError::new(
-                                "link",
-                                format!("incompatible import type for table `{module_name}::{field_name}`"),
-                            ));
-                        }
-                        Some(export_max) => {
-                            if export_max > import_max {
-                                return Err(RunnerError::new(
-                                    "link",
-                                    format!("incompatible import type for table `{module_name}::{field_name}`"),
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            return Err(RunnerError::new(
-                "link",
-                format!("unknown import: module `{module_name}` table `{field_name}`"),
-            ));
-        }
-        Ok(())
-    }
-
-    fn count_table_imports_before(&self, module: &WasmModule, target: &crate::wasm::decoder::ImportDef) -> usize {
-        let mut count = 0;
-        for import in module.get_imports() {
-            if core::ptr::eq(import, target) {
-                break;
-            }
-            if matches!(import.kind, ImportKind::Table(_)) {
-                count += 1;
-            }
-        }
-        count
-    }
-
-    fn validate_memory_import(
-        &self,
-        _module: &WasmModule,
-        module_name: &str,
-        field_name: &str,
-        import_mem_idx: usize,
-    ) -> RunnerResult<()> {
-        // Use the per-memory MemoryDef if available, else fall back to module-wide fields
-        let (import_min, import_has_max, import_max) = if import_mem_idx < _module.get_memories().len() {
-            let mdef = &_module.get_memories()[import_mem_idx];
-            (mdef.min_pages, mdef.has_max, mdef.max_pages)
-        } else {
-            (_module.memory_min_pages(), _module.has_memory_max(), _module.memory_max_pages())
-        };
-
-        if module_name == SPECTEST_MODULE {
-            if field_name != "memory" && field_name != "shared_memory" {
-                return Err(RunnerError::new(
-                    "link",
-                    format!("unknown import: spectest does not export memory `{field_name}`"),
-                ));
-            }
-            // spectest memory: min=1, max=2, not shared
-            // spectest shared_memory: min=1, max=2, shared
-            let export_is_shared = field_name == "shared_memory";
-            let import_is_shared = import_mem_idx < _module.get_memories().len() && _module.get_memories()[import_mem_idx].is_shared;
-            // shared mismatch: importing shared from non-shared or vice versa
-            if import_is_shared != export_is_shared {
-                return Err(RunnerError::new(
-                    "link",
-                    format!("incompatible import type for memory `{module_name}::{field_name}`: shared mismatch"),
-                ));
-            }
-            if import_min > 1 {
-                return Err(RunnerError::new(
-                    "link",
-                    format!("incompatible import type for memory `{module_name}::{field_name}`: requested min {} > available 1", import_min),
-                ));
-            }
-            if import_has_max && import_max < 2 {
-                return Err(RunnerError::new(
-                    "link",
-                    format!("incompatible import type for memory `{module_name}::{field_name}`: requested max {} < available 2", import_max),
-                ));
-            }
-            return Ok(());
-        }
-
-        if let Some(handle) = self.instances.get(module_name) {
-            let record = handle.borrow();
-            // Find the exported memory index
-            let export_mem_idx = exported_memory_index(record.instance.module(), field_name);
-            if export_mem_idx.is_none() {
-                // Check if the name exists as a different kind
-                let has_any = record.instance.module().get_exports().iter().any(|e| {
-                    record.instance.module().get_name(e.name_offset, e.name_len) == field_name.as_bytes()
-                });
-                if has_any {
-                    return Err(RunnerError::new(
-                        "link",
-                        format!("incompatible import type for `{module_name}::{field_name}`: not a memory export"),
-                    ));
-                }
-                return Err(RunnerError::new(
-                    "link",
-                    format!("unknown import: module `{module_name}` does not export memory `{field_name}`"),
-                ));
-            }
-            let exp_idx = export_mem_idx.unwrap() as usize;
-            // Get export MemoryDef
-            let (export_min, export_has_max, export_max, export_page_size_log2) = if exp_idx < record.instance.module().get_memories().len() {
-                let mdef = &record.instance.module().get_memories()[exp_idx];
-                (mdef.min_pages, mdef.has_max, mdef.max_pages, mdef.page_size_log2)
-            } else {
-                (record.instance.module().memory_min_pages(), record.instance.module().has_memory_max(), record.instance.module().memory_max_pages(), record.instance.module().page_size_log2())
-            };
-            // Check page size compatibility
-            let import_page_size_log2 = if import_mem_idx < _module.get_memories().len() {
-                _module.get_memories()[import_mem_idx].page_size_log2
-            } else {
-                _module.page_size_log2()
-            };
-            if import_page_size_log2 != export_page_size_log2 {
-                return Err(RunnerError::new(
-                    "link",
-                    format!("memory types incompatible for memory `{module_name}::{field_name}`"),
-                ));
-            }
-            // Check memory64 compatibility (memory32 vs memory64)
-            let import_is_64 = if import_mem_idx < _module.get_memories().len() {
-                _module.get_memories()[import_mem_idx].is_memory64
-            } else {
-                _module.is_memory64()
-            };
-            let export_is_64 = if exp_idx < record.instance.module().get_memories().len() {
-                record.instance.module().get_memories()[exp_idx].is_memory64
-            } else {
-                record.instance.module().is_memory64()
-            };
-            if import_is_64 != export_is_64 {
-                return Err(RunnerError::new(
-                    "link",
-                    format!("incompatible import type for memory `{module_name}::{field_name}`: index type mismatch"),
-                ));
-            }
-            // Get actual memory size in pages using the correct page size
-            let actual_mem_size = record.instance.memory_sizes().get(exp_idx).copied().unwrap_or(0);
-            let page_size = match export_page_size_log2 {
-                Some(log2) => 1usize << log2,
-                None => 65536,
-            };
-            let actual_pages = (actual_mem_size / page_size) as u32;
-            let available_min = actual_pages.max(export_min);
-
-            if import_min > available_min {
-                return Err(RunnerError::new(
-                    "link",
-                    format!("incompatible import type for memory `{module_name}::{field_name}`"),
-                ));
-            }
-            if import_has_max {
-                if !export_has_max {
-                    return Err(RunnerError::new(
-                        "link",
-                        format!("incompatible import type for memory `{module_name}::{field_name}`"),
-                    ));
-                }
-                if export_max > import_max {
-                    return Err(RunnerError::new(
-                        "link",
-                        format!("incompatible import type for memory `{module_name}::{field_name}`"),
-                    ));
-                }
-            }
-        } else {
-            return Err(RunnerError::new(
-                "link",
-                format!("unknown import: module `{module_name}` memory `{field_name}`"),
-            ));
-        }
-        Ok(())
-    }
-
-    fn validate_global_import(
-        &self,
-        module_name: &str,
-        field_name: &str,
-        val_type_byte: u8,
-        mutable: bool,
-        heap_type: Option<i32>,
-    ) -> RunnerResult<()> {
-        let val_type = decode_valtype_byte(val_type_byte).ok_or_else(|| {
-            RunnerError::new("link", format!("unsupported imported global type 0x{val_type_byte:02x}"))
-        })?;
-
-        if module_name == SPECTEST_MODULE {
-            // Spectest globals are all immutable
-            let spectest_val = spectest_global(field_name).ok_or_else(|| {
-                RunnerError::new("link", format!("unknown import: spectest does not export global `{field_name}`"))
-            })?;
-            // Check type match
-            if !value_matches_type(spectest_val, val_type) {
-                return Err(RunnerError::new(
-                    "link",
-                    format!("incompatible import type for global `{module_name}::{field_name}`"),
-                ));
-            }
-            // spectest globals are immutable - importing as mutable is an error
-            if mutable {
-                return Err(RunnerError::new(
-                    "link",
-                    format!("incompatible import type for global `{module_name}::{field_name}`: mutability mismatch"),
-                ));
-            }
-            return Ok(());
-        }
-
-        if let Some(handle) = self.instances.get(module_name) {
-            let record = handle.borrow();
-            // Find the exported global
-            let global_idx = exported_global_index(record.instance.module(), field_name);
-            if global_idx.is_none() {
-                // Check if name exists as different kind
-                let has_any = record.instance.module().get_exports().iter().any(|e| {
-                    record.instance.module().get_name(e.name_offset, e.name_len) == field_name.as_bytes()
-                });
-                if has_any {
-                    return Err(RunnerError::new(
-                        "link",
-                        format!("incompatible import type for `{module_name}::{field_name}`: not a global export"),
-                    ));
-                }
-                return Err(RunnerError::new(
-                    "link",
-                    format!("unknown import: module `{module_name}` does not export global `{field_name}`"),
-                ));
-            }
-            let idx = global_idx.unwrap() as usize;
-            // Check type
-            if let Some(gdef) = record.instance.module().get_globals().get(idx) {
-                if gdef.val_type != val_type && !global_types_compatible(val_type, val_type_byte, heap_type, gdef.val_type, gdef.heap_type, mutable) {
-                    return Err(RunnerError::new(
-                        "link",
-                        format!("incompatible import type for global `{module_name}::{field_name}`: type mismatch"),
-                    ));
-                }
-                if gdef.mutable != mutable {
-                    return Err(RunnerError::new(
-                        "link",
-                        format!("incompatible import type for global `{module_name}::{field_name}`: mutability mismatch"),
-                    ));
-                }
-            }
-        } else {
-            return Err(RunnerError::new(
-                "link",
-                format!("unknown import: module `{module_name}` global `{field_name}`"),
-            ));
-        }
-        Ok(())
-    }
-
-    fn dispatch_host_call(
-        &mut self,
-        instance: &mut WasmInstance,
-        import_idx: u32,
-        args: &[Value],
-    ) -> RunnerResult<Option<Value>> {
-        let import = nth_function_import(instance.module(), import_idx).ok_or_else(|| {
-            RunnerError::new("link", format!("unknown function import index {import_idx}"))
-        })?;
-        let module_name = bytes_to_string(instance.module().get_name(
-            import.module_name_offset,
-            import.module_name_len,
-        ));
-        let field_name = bytes_to_string(instance.module().get_name(
-            import.field_name_offset,
-            import.field_name_len,
-        ));
-
-        if module_name == "wasbi" {
-            return crate::wasm::host::handle_host_call(instance, import_idx, args, args.len() as u8)
-                .map_err(RunnerError::trap);
-        }
-
-        if module_name == SPECTEST_MODULE {
-            return dispatch_spectest(self.verbose, &field_name, args);
-        }
-
-        let handle = self.instances.get(&module_name).cloned().ok_or_else(|| {
-            RunnerError::new(
-                "link",
-                format!("unknown import module `{module_name}`"),
-            )
-        })?;
-        let target_idx = {
-            let record = handle.borrow();
-            record
-                .instance
-                .module()
-                .find_export_func(field_name.as_bytes())
-                .ok_or_else(|| {
-                    RunnerError::new(
-                        "link",
-                        format!("module `{module_name}` does not export function `{field_name}`"),
-                    )
-                })?
-        };
-        let results = self.execute_call(&handle, target_idx, args)?;
-        match results.len() {
-            0 => Ok(None),
-            1 => Ok(Some(results[0])),
-            len => Err(RunnerError::new(
-                "link",
-                format!(
-                    "imported function `{module_name}::{field_name}` returned {len} values; wasbi host-call ABI supports at most one",
-                ),
-            )),
-        }
-    }
-
-    /// Like dispatch_host_call, but maps exception tag indices from the callee's
-    /// module space to the caller's module space when an exception is thrown.
-    fn dispatch_host_call_ex(
-        &mut self,
-        caller: &mut WasmInstance,
-        import_idx: u32,
-        args: &[Value],
-    ) -> RunnerResult<Option<Value>> {
-        // Get the import info before calling
-        let import = nth_function_import(caller.module(), import_idx).ok_or_else(|| {
-            RunnerError::new("link", format!("unknown function import index {import_idx}"))
-        })?;
-        let module_name = bytes_to_string(caller.module().get_name(
-            import.module_name_offset,
-            import.module_name_len,
-        ));
-
-        match self.dispatch_host_call(caller, import_idx, args) {
-            Ok(val) => Ok(val),
-            Err(mut err) => {
-                if let Some((callee_tag_idx, ref _values)) = err.exception {
-                    // Map the tag from the callee's space to the caller's space.
-                    // Look up the exported tag name in the callee module.
-                    if let Some(callee_handle) = self.instances.get(&module_name).cloned() {
-                        let callee_record = callee_handle.borrow();
-                        // Find the exported name for this tag in the callee module
-                        let mut exported_tag_name = None;
-                        for exp in callee_record.instance.module().get_exports() {
-                            if let ExportKind::Tag(idx) = exp.kind {
-                                if idx == callee_tag_idx {
-                                    exported_tag_name = Some(bytes_to_string(
-                                        callee_record.instance.module().get_name(exp.name_offset, exp.name_len)
-                                    ));
-                                    break;
-                                }
-                            }
-                        }
-
-                        if let Some(tag_name) = exported_tag_name {
-                            // Find the caller's imported tag with the same (module, name)
-                            let mut caller_tag_idx = 0u32;
-                            let mut mapped = false;
-                            for imp in caller.module().get_imports() {
-                                if let ImportKind::Tag(_) = imp.kind {
-                                    let imp_mod = bytes_to_string(
-                                        caller.module().get_name(imp.module_name_offset, imp.module_name_len));
-                                    let imp_field = bytes_to_string(
-                                        caller.module().get_name(imp.field_name_offset, imp.field_name_len));
-                                    if imp_mod == module_name && imp_field == tag_name {
-                                        err.exception = Some((caller_tag_idx, err.exception.take().unwrap().1));
-                                        mapped = true;
-                                        break;
-                                    }
-                                    caller_tag_idx += 1;
-                                }
-                            }
-                            if !mapped {
-                                // Tag not imported by caller — use u32::MAX so only catch_all matches
-                                err.exception = Some((u32::MAX, err.exception.take().unwrap().1));
-                            }
-                        } else {
-                            // Tag not exported by callee — use u32::MAX
-                            err.exception = Some((u32::MAX, err.exception.take().unwrap().1));
-                        }
-                    }
-                }
-                Err(err)
-            }
-        }
-    }
+    // ─── Assertion helpers ──────────────────────────────────────────────
 
     fn assert_message(
         &self,
@@ -2762,29 +1227,27 @@ impl WastRunner {
     }
 
     /// Unwrap a GcRef pointing to an Externalized object to its inner value.
-    /// This handles the round-trip: ref.extern N -> Externalized { I32(N) } -> I32(N).
     fn unwrap_externref(&self, val: &Value) -> Value {
         use crate::wasm::runtime::GcObject;
         if let Value::GcRef(idx) = val {
-            // Use the handle from the last invoke (where the GcRef was created),
-            // falling back to the current instance
-            if let Some(handle) = self.last_invoke_handle.as_ref().or(self.current.as_ref()) {
-                let record = handle.borrow();
-                let mut current_idx = *idx as usize;
-                // Unwrap chains of Externalized/Internalized
-                for _ in 0..10 {
-                    if current_idx < record.instance.gc_heap().len() {
-                        match &record.instance.gc_heap()[current_idx] {
-                            GcObject::Externalized { value } | GcObject::Internalized { value } => {
-                                match value {
-                                    Value::GcRef(inner) => { current_idx = *inner as usize; continue; }
-                                    other => return *other,
+            let inst_idx = self.last_invoke_idx.or(self.current_instance);
+            if let Some(inst_idx) = inst_idx {
+                if let Some(inst) = self.store.instance(inst_idx) {
+                    let mut current_idx = *idx as usize;
+                    for _ in 0..10 {
+                        if current_idx < inst.gc_heap().len() {
+                            match &inst.gc_heap()[current_idx] {
+                                GcObject::Externalized { value } | GcObject::Internalized { value } => {
+                                    match value {
+                                        Value::GcRef(inner) => { current_idx = *inner as usize; continue; }
+                                        other => return *other,
+                                    }
                                 }
+                                _ => return *val,
                             }
-                            _ => return *val,
                         }
+                        break;
                     }
-                    break;
                 }
             }
         }
@@ -2844,10 +1307,9 @@ impl WastRunner {
                 )),
             },
             WastRetCore::RefNull(_) => {
-                // null ref: our sentinel is I32(-1) or NullRef
                 match actual {
                     Value::I32(-1) => Ok(()),
-                    Value::I32(v) if *v < 0 => Ok(()), // any negative = null
+                    Value::I32(v) if *v < 0 => Ok(()),
                     Value::NullRef => Ok(()),
                     _ => Err(DirectiveError::assertion(
                         "assert_return",
@@ -2856,7 +1318,6 @@ impl WastRunner {
                 }
             }
             WastRetCore::RefExtern(Some(v)) => {
-                // Unwrap GcRef -> Externalized to compare inner value
                 let unwrapped = self.unwrap_externref(actual);
                 match unwrapped {
                     Value::I32(a) if a as u32 == *v => Ok(()),
@@ -2867,7 +1328,6 @@ impl WastRunner {
                 }
             }
             WastRetCore::RefExtern(None) => {
-                // ref.extern with no value = any non-null externref
                 match actual {
                     Value::NullRef | Value::I32(-1) => Err(DirectiveError::assertion(
                         "assert_return",
@@ -2877,7 +1337,6 @@ impl WastRunner {
                 }
             }
             WastRetCore::RefFunc(None) => {
-                // Any non-null func ref
                 match actual {
                     Value::I32(v) if *v >= 0 => Ok(()),
                     _ => Err(DirectiveError::assertion(
@@ -2887,7 +1346,6 @@ impl WastRunner {
                 }
             }
             WastRetCore::RefFunc(Some(_)) => {
-                // Specific func ref — just check non-null
                 match actual {
                     Value::I32(v) if *v >= 0 => Ok(()),
                     _ => Err(DirectiveError::assertion(
@@ -2897,7 +1355,6 @@ impl WastRunner {
                 }
             }
             WastRetCore::RefI31 | WastRetCore::RefI31Shared => {
-                // Any non-null i31 ref is accepted
                 match actual {
                     Value::NullRef => Err(DirectiveError::assertion(
                         "assert_return",
@@ -2907,7 +1364,6 @@ impl WastRunner {
                 }
             }
             WastRetCore::RefAny | WastRetCore::RefEq => {
-                // Any non-null ref is accepted
                 match actual {
                     Value::NullRef => Err(DirectiveError::assertion(
                         "assert_return",
@@ -2917,7 +1373,6 @@ impl WastRunner {
                 }
             }
             WastRetCore::RefArray => {
-                // Any non-null array ref is accepted
                 match actual {
                     Value::GcRef(_) | Value::I32(_) => Ok(()),
                     Value::NullRef => Err(DirectiveError::assertion(
@@ -2931,7 +1386,6 @@ impl WastRunner {
                 }
             }
             WastRetCore::RefStruct => {
-                // Any non-null struct ref is accepted
                 match actual {
                     Value::GcRef(_) | Value::I32(_) => Ok(()),
                     Value::NullRef => Err(DirectiveError::assertion(
@@ -2945,7 +1399,6 @@ impl WastRunner {
                 }
             }
             WastRetCore::RefHost(_) => {
-                // Host references are not directly supported
                 match actual {
                     Value::NullRef | Value::I32(-1) => Err(DirectiveError::assertion(
                         "assert_return",
@@ -2957,6 +1410,189 @@ impl WastRunner {
         }
     }
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Spectest module builder
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Build a minimal WASM module that provides the spectest globals, memory, and table.
+fn build_spectest_module() -> Vec<u8> {
+    let mut wasm = Vec::new();
+    // Magic + version
+    wasm.extend_from_slice(b"\x00asm");
+    wasm.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+
+    // Sections must be in order: table(4), memory(5), global(6), export(7)
+
+    // === Table section (section 4) ===
+    // 2 tables: funcref min=10 max=20, table64 funcref min=0 max=0
+    {
+        let mut tables = Vec::new();
+        encode_u32(&mut tables, 2); // count
+
+        // table 0: funcref, min=10, max=20
+        tables.push(0x70); // funcref
+        tables.push(0x01); // has_max flag
+        encode_u32(&mut tables, 10); // min
+        encode_u32(&mut tables, 20); // max
+
+        // table 1: table64 funcref, min=0, max=0
+        // Encode as: 0x70 (funcref) with table64 flag (0x04 | 0x01 = 0x05)
+        tables.push(0x70); // funcref
+        tables.push(0x05); // flags: has_max (0x01) | table64 (0x04)
+        encode_u32(&mut tables, 0); // min (i64-encoded as LEB128)
+        encode_u32(&mut tables, 0); // max
+
+        wasm.push(0x04); // section id = Table
+        encode_u32(&mut wasm, tables.len() as u32);
+        wasm.extend_from_slice(&tables);
+    }
+
+    // === Memory section (section 5) ===
+    // 2 memories: regular min=1 max=2, shared min=1 max=2
+    {
+        let mut mems = Vec::new();
+        encode_u32(&mut mems, 2); // count
+
+        // memory 0: regular, min=1, max=2
+        mems.push(0x01); // has_max flag
+        encode_u32(&mut mems, 1); // min
+        encode_u32(&mut mems, 2); // max
+
+        // memory 1: shared, min=1, max=2
+        mems.push(0x03); // has_max flag (0x01) | shared flag (0x02)
+        encode_u32(&mut mems, 1); // min
+        encode_u32(&mut mems, 2); // max
+
+        wasm.push(0x05); // section id = Memory
+        encode_u32(&mut wasm, mems.len() as u32);
+        wasm.extend_from_slice(&mems);
+    }
+
+    // === Global section (section 6) ===
+    // 6 globals: global_i32=666, global_i64=666, global_f32=666.6, global_f64=666.6,
+    //            global_funcref=null, global_externref=null
+    {
+        let mut globals = Vec::new();
+        let count = 6u32;
+        encode_u32(&mut globals, count);
+
+        // global_i32: i32, immutable, value 666
+        globals.push(0x7F); // i32
+        globals.push(0x00); // immutable
+        globals.push(0x41); // i32.const
+        encode_i32(&mut globals, 666);
+        globals.push(0x0B); // end
+
+        // global_i64: i64, immutable, value 666
+        globals.push(0x7E); // i64
+        globals.push(0x00); // immutable
+        globals.push(0x42); // i64.const
+        encode_i64(&mut globals, 666);
+        globals.push(0x0B); // end
+
+        // global_f32: f32, immutable, value 666.6
+        globals.push(0x7D); // f32
+        globals.push(0x00); // immutable
+        globals.push(0x43); // f32.const
+        globals.extend_from_slice(&f32::from_bits(0x4426_a666).to_le_bytes());
+        globals.push(0x0B); // end
+
+        // global_f64: f64, immutable, value 666.6
+        globals.push(0x7C); // f64
+        globals.push(0x00); // immutable
+        globals.push(0x44); // f64.const
+        globals.extend_from_slice(&f64::from_bits(0x4084_d4cc_cccc_cccd).to_le_bytes());
+        globals.push(0x0B); // end
+
+        // global_funcref: funcref, immutable, null
+        globals.push(0x70); // funcref
+        globals.push(0x00); // immutable
+        globals.push(0xD0); // ref.null
+        globals.push(0x70); // funcref
+        globals.push(0x0B); // end
+
+        // global_externref: externref, immutable, null
+        globals.push(0x6F); // externref
+        globals.push(0x00); // immutable
+        globals.push(0xD0); // ref.null
+        globals.push(0x6F); // externref
+        globals.push(0x0B); // end
+
+        wasm.push(0x06); // section id = Global
+        encode_u32(&mut wasm, globals.len() as u32);
+        wasm.extend_from_slice(&globals);
+    }
+
+    // === Export section (section 7) ===
+    {
+        let mut exports = Vec::new();
+        let export_list: &[(&str, u8, u32)] = &[
+            ("global_i32", 0x03, 0),     // global export
+            ("global_i64", 0x03, 1),
+            ("global_f32", 0x03, 2),
+            ("global_f64", 0x03, 3),
+            ("global_funcref", 0x03, 4),
+            ("global_externref", 0x03, 5),
+            ("memory", 0x02, 0),         // memory export
+            ("table", 0x01, 0),          // table export
+            ("table64", 0x01, 1),        // table64 export
+        ];
+        encode_u32(&mut exports, export_list.len() as u32);
+        for (name, kind, idx) in export_list {
+            encode_u32(&mut exports, name.len() as u32);
+            exports.extend_from_slice(name.as_bytes());
+            exports.push(*kind);
+            encode_u32(&mut exports, *idx);
+        }
+
+        wasm.push(0x07); // section id = Export
+        encode_u32(&mut wasm, exports.len() as u32);
+        wasm.extend_from_slice(&exports);
+    }
+
+    wasm
+}
+
+fn encode_u32(buf: &mut Vec<u8>, mut val: u32) {
+    loop {
+        let byte = (val & 0x7F) as u8;
+        val >>= 7;
+        if val == 0 {
+            buf.push(byte);
+            return;
+        }
+        buf.push(byte | 0x80);
+    }
+}
+
+fn encode_i32(buf: &mut Vec<u8>, mut val: i32) {
+    loop {
+        let byte = (val & 0x7F) as u8;
+        val >>= 7;
+        if (val == 0 && byte & 0x40 == 0) || (val == -1 && byte & 0x40 != 0) {
+            buf.push(byte);
+            return;
+        }
+        buf.push(byte | 0x80);
+    }
+}
+
+fn encode_i64(buf: &mut Vec<u8>, mut val: i64) {
+    loop {
+        let byte = (val & 0x7F) as u8;
+        val >>= 7;
+        if (val == 0 && byte & 0x40 == 0) || (val == -1 && byte & 0x40 != 0) {
+            buf.push(byte);
+            return;
+        }
+        buf.push(byte | 0x80);
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// File collection + utility functions
+// ═══════════════════════════════════════════════════════════════════════════
 
 pub fn collect_wast_files(path: &Path) -> Result<Vec<PathBuf>> {
     let metadata = fs::metadata(path)
@@ -2998,215 +1634,6 @@ fn is_core_module(module: &QuoteWat<'_>) -> bool {
     matches!(module, QuoteWat::Wat(Wat::Module(_)) | QuoteWat::QuoteModule(..))
 }
 
-/// Resolve a function reference from `source_handle` at `source_func_idx` into
-/// the `host_module`'s function index space.
-///
-/// For local functions in the source: copies the function body into host_module
-/// and returns the new function index.
-///
-/// For import functions in the source: if the import points to a function that
-/// exists in host_module (i.e., the source imported from the host), returns the
-/// host's own function index directly. Otherwise copies from the ultimate source.
-fn resolve_cross_module_function(
-    host_module: &mut WasmModule,
-    source_handle: &InstanceHandle,
-    source_func_idx: u32,
-    instances: &HashMap<String, InstanceHandle>,
-) -> u32 {
-    let source = source_handle.borrow();
-    let src_mod = source.instance.module();
-    let src_import_count = src_mod.func_import_count();
-
-    if (source_func_idx as usize) < src_import_count {
-        // Source function is an import. Resolve the import to the actual module.
-        let mut func_seen = 0u32;
-        for imp in src_mod.get_imports() {
-            if let ImportKind::Func(_) = imp.kind {
-                if func_seen == source_func_idx {
-                    let mod_name = bytes_to_string(src_mod.get_name(
-                        imp.module_name_offset,
-                        imp.module_name_len,
-                    ));
-                    let fld_name = bytes_to_string(src_mod.get_name(
-                        imp.field_name_offset,
-                        imp.field_name_len,
-                    ));
-                    drop(source);
-
-                    // First check if the target is the host module itself
-                    // (avoids RefCell borrow conflicts)
-                    if let Some(host_idx) = host_module.find_export_func(fld_name.as_bytes()) {
-                        return host_idx;
-                    }
-
-                    // Find the target function in the named module
-                    if let Some(target_handle) = instances.get(&mod_name) {
-                        if let Ok(target) = target_handle.try_borrow() {
-                            if let Some(target_idx) = target.instance.module().find_export_func(fld_name.as_bytes()) {
-                                drop(target);
-                                // Copy from the target module
-                                return resolve_cross_module_function(
-                                    host_module,
-                                    target_handle,
-                                    target_idx,
-                                    instances,
-                                );
-                            }
-                        }
-                    }
-                    // Fallback
-                    return source_func_idx;
-                }
-                func_seen += 1;
-            }
-        }
-        drop(source);
-        return source_func_idx;
-    }
-
-    // Local function: copy it using the engine utility
-    drop(source);
-    let source = source_handle.borrow();
-    copy_function_from_module(host_module, source.instance.module(), source_func_idx)
-}
-
-fn validate_spectest_func_signature(name: &str, sig: &FuncTypeDef) -> RunnerResult<()> {
-    let (expected_params, expected_results): (&[ValType], &[ValType]) = match name {
-        "print" => (&[], &[]),
-        "print_i32" => (&[ValType::I32], &[]),
-        "print_i64" => (&[ValType::I64], &[]),
-        "print_f32" => (&[ValType::F32], &[]),
-        "print_f64" => (&[ValType::F64], &[]),
-        "print_i32_f32" => (&[ValType::I32, ValType::F32], &[]),
-        "print_f64_f64" => (&[ValType::F64, ValType::F64], &[]),
-        "print32" | "print64" => return Ok(()),
-        _ => return Ok(()),
-    };
-
-    if sig.param_count as usize != expected_params.len()
-        || sig.result_count as usize != expected_results.len()
-    {
-        return Err(RunnerError::new(
-            "link",
-            format!("incompatible import type for spectest function `{name}`"),
-        ));
-    }
-    for (i, expected) in expected_params.iter().enumerate() {
-        if sig.params[i] != *expected {
-            return Err(RunnerError::new(
-                "link",
-                format!("incompatible import type for spectest function `{name}`"),
-            ));
-        }
-    }
-    for (i, expected) in expected_results.iter().enumerate() {
-        if sig.results[i] != *expected {
-            return Err(RunnerError::new(
-                "link",
-                format!("incompatible import type for spectest function `{name}`"),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn ensure_spectest_function(name: &str) -> RunnerResult<()> {
-    match name {
-        "print"
-        | "print_i32"
-        | "print_i64"
-        | "print_f32"
-        | "print_f64"
-        | "print_i32_f32"
-        | "print_f64_f64"
-        | "print32"
-        | "print64" => Ok(()),
-        _ => Err(RunnerError::new(
-            "link",
-            format!("unknown spectest function `{name}`"),
-        )),
-    }
-}
-
-fn dispatch_spectest(verbose: bool, name: &str, args: &[Value]) -> RunnerResult<Option<Value>> {
-    match name {
-        "print" => {
-            if verbose {
-                println!("[spectest] print()");
-            }
-            Ok(None)
-        }
-        "print_i32" => {
-            if verbose {
-                println!("[spectest] print_i32({})", args.get(0).copied().unwrap_or(Value::I32(0)).as_i32());
-            }
-            Ok(None)
-        }
-        "print_i64" => {
-            if verbose {
-                println!("[spectest] print_i64({})", args.get(0).copied().unwrap_or(Value::I64(0)).as_i64());
-            }
-            Ok(None)
-        }
-        "print_f32" => {
-            if verbose {
-                println!("[spectest] print_f32({:?})", args.get(0).copied().unwrap_or(Value::F32(0.0)));
-            }
-            Ok(None)
-        }
-        "print_f64" => {
-            if verbose {
-                println!("[spectest] print_f64({:?})", args.get(0).copied().unwrap_or(Value::F64(0.0)));
-            }
-            Ok(None)
-        }
-        "print_i32_f32" => {
-            if verbose {
-                let i = args.get(0).copied().unwrap_or(Value::I32(0)).as_i32();
-                let f = args.get(1).copied().unwrap_or(Value::F32(0.0)).as_f32();
-                println!("[spectest] print_i32_f32({i}, {f:?})");
-            }
-            Ok(None)
-        }
-        "print_f64_f64" => {
-            if verbose {
-                let a = args.get(0).copied().unwrap_or(Value::F64(0.0)).as_f64();
-                let b = args.get(1).copied().unwrap_or(Value::F64(0.0)).as_f64();
-                println!("[spectest] print_f64_f64({a:?}, {b:?})");
-            }
-            Ok(None)
-        }
-        "print32" => {
-            if verbose {
-                println!("[spectest] print32({})", args.get(0).copied().unwrap_or(Value::I32(0)).as_i32());
-            }
-            Ok(None)
-        }
-        "print64" => {
-            if verbose {
-                println!("[spectest] print64({})", args.get(0).copied().unwrap_or(Value::I64(0)).as_i64());
-            }
-            Ok(None)
-        }
-        _ => Err(RunnerError::new(
-            "link",
-            format!("unknown spectest function `{name}`"),
-        )),
-    }
-}
-
-fn spectest_global(name: &str) -> Option<Value> {
-    match name {
-        "global_i32" => Some(Value::I32(666)),
-        "global_i64" => Some(Value::I64(666)),
-        "global_f32" => Some(Value::F32(f32::from_bits(0x4426_a666))),
-        "global_f64" => Some(Value::F64(f64::from_bits(0x4084_d4cc_cccc_cccd))),
-        "global_funcref" => Some(Value::I32(-1)),    // null funcref
-        "global_externref" => Some(Value::I32(-1)),   // null externref
-        _ => None,
-    }
-}
-
 fn trap_message(err: &WasmError) -> String {
     match err {
         WasmError::DivisionByZero => "integer divide by zero".to_string(),
@@ -3238,6 +1665,10 @@ fn trap_message(err: &WasmError) -> String {
         other => format!("{other:?}"),
     }
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Float and V128 matching helpers
+// ═══════════════════════════════════════════════════════════════════════════
 
 fn f32_matches(actual: f32, expected: &NanPattern<F32>) -> std::result::Result<(), DirectiveError> {
     let actual_bits = actual.to_bits();
