@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="wasbi.png" alt="Wasbi Logo" width="200">
+</p>
+
 # Wasbi - WebAssembly (Wasm) Interpreter
 
 [![license-badge]][license-url]
