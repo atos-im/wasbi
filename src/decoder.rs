@@ -1930,6 +1930,7 @@ fn decode_element_section(
                     _ => 0,
                 };
                 let num_elems = decode_leb128_u32(bytes, pos)? as usize;
+                if num_elems > MAX_ELEMENTS_PER_SEGMENT { return Err(WasmError::InvalidSection); }
                 let mut func_indices = alloc::vec::Vec::with_capacity(num_elems);
                 for _ in 0..num_elems {
                     func_indices.push(decode_leb128_u32(bytes, pos)?);
@@ -1953,6 +1954,7 @@ fn decode_element_section(
                     return Err(WasmError::InvalidSection);
                 }
                 let num_elems = decode_leb128_u32(bytes, pos)? as usize;
+                if num_elems > MAX_ELEMENTS_PER_SEGMENT { return Err(WasmError::InvalidSection); }
                 let mut func_indices = alloc::vec::Vec::with_capacity(num_elems);
                 for _ in 0..num_elems {
                     func_indices.push(decode_leb128_u32(bytes, pos)?);
@@ -1986,6 +1988,7 @@ fn decode_element_section(
                     return Err(WasmError::InvalidSection);
                 }
                 let num_elems = decode_leb128_u32(bytes, pos)? as usize;
+                if num_elems > MAX_ELEMENTS_PER_SEGMENT { return Err(WasmError::InvalidSection); }
                 let mut func_indices = alloc::vec::Vec::with_capacity(num_elems);
                 for _ in 0..num_elems {
                     func_indices.push(decode_leb128_u32(bytes, pos)?);
@@ -2009,6 +2012,7 @@ fn decode_element_section(
                     return Err(WasmError::InvalidSection);
                 }
                 let num_elems = decode_leb128_u32(bytes, pos)? as usize;
+                if num_elems > MAX_ELEMENTS_PER_SEGMENT { return Err(WasmError::InvalidSection); }
                 let mut func_indices = alloc::vec::Vec::with_capacity(num_elems);
                 for _ in 0..num_elems {
                     func_indices.push(decode_leb128_u32(bytes, pos)?);
@@ -2036,6 +2040,7 @@ fn decode_element_section(
                     _ => 0,
                 };
                 let num_elems = decode_leb128_u32(bytes, pos)? as usize;
+                if num_elems > MAX_ELEMENTS_PER_SEGMENT { return Err(WasmError::InvalidSection); }
                 let mut func_indices = alloc::vec::Vec::with_capacity(num_elems);
                 let mut item_expr_infos = alloc::vec::Vec::with_capacity(num_elems);
                 let mut item_expr_bytes_vec = alloc::vec::Vec::with_capacity(num_elems);
@@ -2068,6 +2073,7 @@ fn decode_element_section(
                 let elem_type =
                     decode_reftype_real_with_limit(bytes, pos, module.func_types.len() as u32)?;
                 let num_elems = decode_leb128_u32(bytes, pos)? as usize;
+                if num_elems > MAX_ELEMENTS_PER_SEGMENT { return Err(WasmError::InvalidSection); }
                 let mut func_indices = alloc::vec::Vec::with_capacity(num_elems);
                 let mut item_expr_infos = alloc::vec::Vec::with_capacity(num_elems);
                 let mut item_expr_bytes_vec = alloc::vec::Vec::with_capacity(num_elems);
@@ -2109,6 +2115,7 @@ fn decode_element_section(
                 let elem_type =
                     decode_reftype_real_with_limit(bytes, pos, module.func_types.len() as u32)?;
                 let num_elems = decode_leb128_u32(bytes, pos)? as usize;
+                if num_elems > MAX_ELEMENTS_PER_SEGMENT { return Err(WasmError::InvalidSection); }
                 let mut func_indices = alloc::vec::Vec::with_capacity(num_elems);
                 let mut item_expr_infos = alloc::vec::Vec::with_capacity(num_elems);
                 let mut item_expr_bytes_vec = alloc::vec::Vec::with_capacity(num_elems);
@@ -2141,6 +2148,7 @@ fn decode_element_section(
                 let elem_type =
                     decode_reftype_real_with_limit(bytes, pos, module.func_types.len() as u32)?;
                 let num_elems = decode_leb128_u32(bytes, pos)? as usize;
+                if num_elems > MAX_ELEMENTS_PER_SEGMENT { return Err(WasmError::InvalidSection); }
                 let mut func_indices = alloc::vec::Vec::with_capacity(num_elems);
                 let mut item_expr_infos = alloc::vec::Vec::with_capacity(num_elems);
                 let mut item_expr_bytes_vec = alloc::vec::Vec::with_capacity(num_elems);

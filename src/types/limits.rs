@@ -43,4 +43,5 @@ pub const MAX_GLOBALS: usize = 1_000;
 pub const MAX_TABLE_SIZE: usize = 65_536;
 pub const MAX_DATA_SEGMENTS: usize = 1_000;
 pub const MAX_ELEMENT_SEGMENTS: usize = 1_000;
-pub const MAX_BR_TABLE_SIZE: usize = 4_096;
+pub const MAX_BR_TABLE_SIZE: usize = 100_000;
+pub const MAX_ELEMENTS_PER_SEGMENT: usize = 100_000;

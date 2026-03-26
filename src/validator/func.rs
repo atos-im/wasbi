@@ -769,6 +769,9 @@ impl<'a> Validator<'a> {
                 // ── br_table ──
                 0x0E => {
                     let count = self.read_u32()? as usize;
+                    if count > crate::types::MAX_BR_TABLE_SIZE {
+                        return Err(WasmError::InvalidSection);
+                    }
                     let mut labels = Vec::with_capacity(count + 1);
                     for _ in 0..=count {
                         labels.push(self.read_u32()?);
