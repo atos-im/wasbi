@@ -1,3 +1,4 @@
+mod legacy_eh;
 mod runner;
 pub mod wasm;
 
