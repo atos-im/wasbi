@@ -1320,17 +1320,14 @@ impl Store {
                         ) {
                             // Check shared flag
                             if imp_mem.is_shared != src_mem.is_shared {
-                                mem_import_idx += 1;
                                 return Err(WasmError::TypeMismatch);
                             }
                             // Check memory64 flag
                             if imp_mem.is_memory64 != src_mem.is_memory64 {
-                                mem_import_idx += 1;
                                 return Err(WasmError::TypeMismatch);
                             }
                             // Check page_size
                             if imp_mem.page_size_log2 != src_mem.page_size_log2 {
-                                mem_import_idx += 1;
                                 return Err(WasmError::TypeMismatch);
                             }
                             // Check min pages using ACTUAL runtime size
@@ -1344,14 +1341,12 @@ impl Store {
                                 .unwrap_or(src_mem.min_pages);
                             let available_min = actual_pages.max(src_mem.min_pages);
                             if available_min < imp_mem.min_pages {
-                                mem_import_idx += 1;
                                 return Err(WasmError::TypeMismatch);
                             }
                             // Check max pages
                             if imp_mem.has_max
                                 && (!src_mem.has_max || src_mem.max_pages > imp_mem.max_pages)
                             {
-                                mem_import_idx += 1;
                                 return Err(WasmError::TypeMismatch);
                             }
                         }
@@ -1366,13 +1361,11 @@ impl Store {
                             // Table element types must match exactly (tables are mutable,
                             // so both covariance and contravariance apply → invariance).
                             if *elem_type != src_table.elem_type {
-                                table_import_idx += 1;
                                 return Err(WasmError::TypeMismatch);
                             }
                             let imp_tables = module.get_tables();
                             if let Some(imp_table) = imp_tables.get(table_import_idx) {
                                 if imp_table.is_table64 != src_table.is_table64 {
-                                    table_import_idx += 1;
                                     return Err(WasmError::TypeMismatch);
                                 }
                                 // Use actual runtime table size
@@ -1382,14 +1375,12 @@ impl Store {
                                     .unwrap_or(src_table.min);
                                 let available_min = actual_min.max(src_table.min);
                                 if available_min < imp_table.min {
-                                    table_import_idx += 1;
                                     return Err(WasmError::TypeMismatch);
                                 }
                                 if let Some(imp_max) = imp_table.max {
                                     match src_table.max {
                                         Some(src_max) if src_max <= imp_max => {}
                                         _ => {
-                                            table_import_idx += 1;
                                             return Err(WasmError::TypeMismatch);
                                         }
                                     }
