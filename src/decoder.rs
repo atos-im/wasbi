@@ -298,6 +298,10 @@ pub struct WasmModule {
 
     /// Name bytes — import/export names are copied here.
     pub(crate) names: Vec<u8>,
+
+    /// Full original WASM binary — needed for re-evaluating offset expressions
+    /// that reference imported globals (positions in offset_expr_range point here).
+    pub(crate) original_bytes: Vec<u8>,
 }
 
 impl Default for WasmModule {
@@ -341,6 +345,7 @@ impl WasmModule {
             has_self_ref_types: false,
             code: Vec::new(),
             names: Vec::new(),
+            original_bytes: Vec::new(),
         }
     }
 
@@ -460,6 +465,10 @@ impl WasmModule {
     /// Raw bytecode.
     pub fn get_code(&self) -> &[u8] {
         &self.code
+    }
+    /// Full original WASM binary.
+    pub fn get_original_bytes(&self) -> &[u8] {
+        &self.original_bytes
     }
     /// Mutable raw bytecode.
     pub fn get_code_mut(&mut self) -> &mut Vec<u8> {
@@ -698,6 +707,9 @@ pub fn decode(bytes: &[u8]) -> Result<WasmModule, WasmError> {
     if module.code_uses_data_count && module.data_count.is_none() {
         return Err(WasmError::InvalidSection);
     }
+
+    // Save the original bytes for re-evaluating offset expressions
+    module.original_bytes = bytes.to_vec();
 
     Ok(module)
 }

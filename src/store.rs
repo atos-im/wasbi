@@ -392,7 +392,13 @@ impl Store {
         name: Option<&str>,
     ) -> Result<usize, WasmError> {
         // Save original bytes for fixup_segment_offsets
-        let original_bytes = module.get_code().to_vec();
+        // Use the full WASM binary (not just code section) because
+        // offset_expr_range positions reference the full binary.
+        let original_bytes = if module.get_original_bytes().is_empty() {
+            module.get_code().to_vec()
+        } else {
+            module.get_original_bytes().to_vec()
+        };
 
         // 0. Validate imports before modifying the module.
         self.validate_imports_with_runtime(&module)?;
@@ -498,6 +504,26 @@ impl Store {
                 );
                 if seg_idx < module.element_segments.len() && item_idx < module.element_segments[seg_idx].func_indices.len() {
                     module.element_segments[seg_idx].func_indices[item_idx] = new_idx;
+                    // Update the item expression bytes to use ref.func with the
+                    // new function index, so eval_gc_elem_exprs produces the
+                    // correct value when it re-evaluates.
+                    if item_idx < module.element_segments[seg_idx].item_expr_bytes.len() {
+                        let mut new_bytes = Vec::new();
+                        new_bytes.push(0xD2); // ref.func
+                        // LEB128-encode the function index
+                        let mut v = new_idx;
+                        loop {
+                            let byte = (v & 0x7F) as u8;
+                            v >>= 7;
+                            if v == 0 {
+                                new_bytes.push(byte);
+                                break;
+                            }
+                            new_bytes.push(byte | 0x80);
+                        }
+                        new_bytes.push(0x0B); // end
+                        module.element_segments[seg_idx].item_expr_bytes[item_idx] = new_bytes;
+                    }
                 }
             }
             // Verify the translation worked by checking the func_indices
@@ -841,6 +867,100 @@ impl Store {
                             tbl[copy_len..].copy_from_slice(&exp_table[copy_len..]);
                         }
                     }
+                }
+            }
+        }
+
+        // 9b. Set up table aliases when multiple imports resolve to the same source table
+        {
+            let mut seen: Vec<(usize, usize, usize)> = Vec::new(); // (src_idx, src_tbl_idx, imp_tbl_idx)
+            for (i, &(src_idx, src_tbl_idx)) in table_sources.iter().enumerate() {
+                let imp_tbl_idx = if i < table_import_info.len() {
+                    table_import_info[i].0
+                } else {
+                    i
+                };
+                // Check if we already have an import pointing to the same source table
+                if let Some((_, _, first_imp_idx)) = seen.iter().find(|(si, sti, _)| *si == src_idx && *sti == src_tbl_idx) {
+                    // Alias this table to the first one
+                    if let Some(inst) = self.instances.get_mut(new_idx) {
+                        let aliases = inst.table_aliases_mut();
+                        if imp_tbl_idx < aliases.len() {
+                            aliases[imp_tbl_idx] = Some(*first_imp_idx);
+                        }
+                    }
+                } else {
+                    seen.push((src_idx, src_tbl_idx, imp_tbl_idx));
+                }
+            }
+        }
+
+        // 9c. Set up global aliases for duplicate global imports
+        {
+            let mut seen: Vec<(usize, usize, usize)> = Vec::new();
+            for (i, (_, _, mod_name, fld_name)) in global_import_info.iter().enumerate() {
+                if let Some(ExternVal::Global(src_idx, global_idx)) =
+                    self.linker.resolve_str(mod_name, fld_name)
+                {
+                    if let Some((_, _, first_imp_idx)) = seen.iter().find(|(si, sgi, _)| *si == *src_idx && *sgi == *global_idx as usize) {
+                        if let Some(inst) = self.instances.get_mut(new_idx) {
+                            let aliases = inst.global_aliases_mut();
+                            if i < aliases.len() {
+                                aliases[i] = Some(*first_imp_idx);
+                            }
+                        }
+                    } else {
+                        seen.push((*src_idx, *global_idx as usize, i));
+                    }
+                }
+            }
+        }
+
+        // 9d. Set up memory aliases for duplicate memory imports
+        // After aliasing, merge data from aliased memories into the target
+        {
+            let mut seen: Vec<(usize, usize, usize)> = Vec::new();
+            for (i, &(src_idx, src_mem_idx)) in memory_sources.iter().enumerate() {
+                let imp_mem_idx = if i < memory_import_info.len() {
+                    memory_import_info[i].0
+                } else {
+                    i
+                };
+                if let Some((_, _, first_imp_idx)) = seen.iter().find(|(si, smi, _)| *si == src_idx && *smi == src_mem_idx) {
+                    let first_imp_idx = *first_imp_idx;
+                    // Before aliasing, copy any data from this memory to the first one
+                    // (data segments may have written to this memory)
+                    if let Some(inst) = self.instances.get_mut(new_idx) {
+                        let this_size = inst.get_memory_size(imp_mem_idx).unwrap_or(0);
+                        if this_size > 0 {
+                            let first_size = inst.get_memory_size(first_imp_idx).unwrap_or(0);
+                            // Copy non-zero bytes from this memory to the first one
+                            let this_data: Vec<u8> = inst.get_memory(imp_mem_idx)
+                                .map(|m| m[..this_size].to_vec())
+                                .unwrap_or_default();
+                            if let Some(first_mem) = inst.get_memory_mut(first_imp_idx) {
+                                if first_mem.len() < this_size {
+                                    first_mem.resize(this_size, 0);
+                                }
+                                // Merge: only copy non-zero bytes (data segments write)
+                                for (j, &b) in this_data.iter().enumerate() {
+                                    if b != 0 && j < first_mem.len() {
+                                        first_mem[j] = b;
+                                    }
+                                }
+                            }
+                            // Also update the first memory's size if needed
+                            if this_size > first_size {
+                                inst.set_memory_size(first_imp_idx, this_size);
+                            }
+                        }
+                        let aliases = inst.memory_aliases_mut();
+                        if imp_mem_idx < aliases.len() {
+                            aliases[imp_mem_idx] = Some(first_imp_idx);
+                        }
+                    }
+                } else {
+                    seen.push((src_idx, src_mem_idx, imp_mem_idx));
                 }
             }
         }
@@ -1694,8 +1814,9 @@ impl Store {
             let _ = export_name;
         }
 
-        // Fallback: return the source tag index (best effort)
-        src_tag
+        // Fallback: return a sentinel value that won't match any catch clause.
+        // Using u32::MAX ensures the exception propagates to catch_all.
+        u32::MAX
     }
 
     /// Resolve a function import to either a host binding or a cross-module WASM function.
