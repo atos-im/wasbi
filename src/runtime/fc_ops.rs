@@ -100,6 +100,10 @@ pub(super) fn execute_fc(inst: &mut WasmInstance) -> ExecResult {
                 if src_end > seg_data_len as u64 || dst_end > msz as u64 {
                     return ExecResult::Trap(WasmError::MemoryOutOfBounds);
                 }
+                let extra = inst.fuel_state.fuel_costs.bulk_memory_cost(n as u64);
+                if !inst.fuel_state.consume_extra(extra) {
+                    return ExecResult::OutOfFuel;
+                }
                 for i in 0..(n as usize) {
                     inst.memory_store.memories[mi][(d as usize) + i] =
                         inst.module.code[seg_data_offset + (s as usize) + i];
@@ -131,6 +135,10 @@ pub(super) fn execute_fc(inst: &mut WasmInstance) -> ExecResult {
             if su.saturating_add(nu) > src_msz || du.saturating_add(nu) > dst_msz {
                 return ExecResult::Trap(WasmError::MemoryOutOfBounds);
             }
+            let extra = inst.fuel_state.fuel_costs.bulk_memory_cost(n as u64);
+            if !inst.fuel_state.consume_extra(extra) {
+                return ExecResult::OutOfFuel;
+            }
             if dst_mi == src_mi {
                 if du <= su {
                     for i in 0..nu {
@@ -160,6 +168,10 @@ pub(super) fn execute_fc(inst: &mut WasmInstance) -> ExecResult {
             let msz = inst.mem_size(mi);
             if du.saturating_add(nu) > msz {
                 return ExecResult::Trap(WasmError::MemoryOutOfBounds);
+            }
+            let extra = inst.fuel_state.fuel_costs.bulk_memory_cost(n as u64);
+            if !inst.fuel_state.consume_extra(extra) {
+                return ExecResult::OutOfFuel;
             }
             for i in 0..nu {
                 inst.memory_store.memories[mi][du + i] = val;
@@ -200,6 +212,10 @@ pub(super) fn execute_fc(inst: &mut WasmInstance) -> ExecResult {
                 let dst_end = (d as u64) + (n as u64);
                 if src_end > seg_len as u64 || dst_end > tbl_len as u64 {
                     return ExecResult::Trap(WasmError::TableIndexOutOfBounds);
+                }
+                let extra = inst.fuel_state.fuel_costs.bulk_table_cost(n as u64);
+                if !inst.fuel_state.consume_extra(extra) {
+                    return ExecResult::OutOfFuel;
                 }
                 let rt = resolve_alias(&inst.table_store.table_aliases, tbl_idx);
                 for i in 0..(n as usize) {
@@ -259,6 +275,10 @@ pub(super) fn execute_fc(inst: &mut WasmInstance) -> ExecResult {
             {
                 return ExecResult::Trap(WasmError::TableIndexOutOfBounds);
             }
+            let extra = inst.fuel_state.fuel_costs.bulk_table_cost(n);
+            if !inst.fuel_state.consume_extra(extra) {
+                return ExecResult::OutOfFuel;
+            }
             let rd = resolve_alias(&inst.table_store.table_aliases, dst_tbl);
             let rs = resolve_alias(&inst.table_store.table_aliases, src_tbl);
             if rd == rs {
@@ -289,6 +309,7 @@ pub(super) fn execute_fc(inst: &mut WasmInstance) -> ExecResult {
                 try_exec!(inst.pop_i32()) as u32 as u64
             };
             let init = try_exec!(inst.pop());
+            // Fuel charged after success check (n can be enormous for failing grows)
             if tbl_idx >= inst.table_store.tables.len() {
                 if is_t64 {
                     try_exec!(inst.push(Value::I64(-1)));
@@ -299,14 +320,20 @@ pub(super) fn execute_fc(inst: &mut WasmInstance) -> ExecResult {
                 let old_size = inst.table_store.tables[inst.tbl(tbl_idx)].len() as u64;
                 let new_size = old_size + n;
                 let max = inst.module.tables.get(tbl_idx).and_then(|t| t.max);
-                let limit = max.map_or(MAX_TABLE_SIZE as u64, |m| m as u64);
-                if new_size > limit || new_size > MAX_TABLE_SIZE as u64 {
+                let module_limit = max.map_or(MAX_TABLE_SIZE as u64, |m| m as u64);
+                let limit = module_limit.min(inst.max_table_elements as u64);
+                if new_size > limit {
                     if is_t64 {
                         try_exec!(inst.push(Value::I64(-1)));
                     } else {
                         try_exec!(inst.push(Value::I32(-1)));
                     }
                 } else {
+                    // Charge fuel proportional to actual growth
+                    let extra = inst.fuel_state.fuel_costs.bulk_table_cost(n);
+                    if !inst.fuel_state.consume_extra(extra) {
+                        return ExecResult::OutOfFuel;
+                    }
                     let fill_val = match init {
                         Value::NullRef => None,
                         Value::I32(v) => {
@@ -365,6 +392,10 @@ pub(super) fn execute_fc(inst: &mut WasmInstance) -> ExecResult {
                 || du.saturating_add(nu) > inst.table_store.tables[inst.tbl(tbl_idx)].len()
             {
                 return ExecResult::Trap(WasmError::TableIndexOutOfBounds);
+            }
+            let extra = inst.fuel_state.fuel_costs.bulk_table_cost(n);
+            if !inst.fuel_state.consume_extra(extra) {
+                return ExecResult::OutOfFuel;
             }
             let entry = match raw_val {
                 Value::NullRef => None,

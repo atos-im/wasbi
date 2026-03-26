@@ -55,9 +55,11 @@ The public API wraps the internal pipeline:
 - **`Module`** — decode + validate in one step via `Module::new(engine, bytes)`
 - **`Instance`** — runtime state, created from Module + Engine
 - **`Linker`** — register host functions by (module, field) name
+- **`Caller`** — narrow host-side view for memory/global/fuel access during imports
 
-Internal types (`WasmModule`, `WasmInstance`) have `pub(crate)` fields
-and are accessible via `as_inner()` escape hatches during migration.
+Internal types (`WasmModule`, `WasmInstance`) remain crate-private implementation
+details. The public API is centered on `Engine`, `Module`, `Instance`,
+`Linker`, and `Caller`.
 
 ## Decoder
 
@@ -89,6 +91,8 @@ The validator (`validator.rs` + `validator/func.rs`) performs:
 2. **Function body validation**: stack-based type checking for every
    instruction. Tracks an operand type stack and control flow stack.
    Handles polymorphic typing after `unreachable`.
+3. **Feature gating**: proposal opcodes guarded by Cargo features are
+   rejected during validation when the corresponding feature is disabled.
 
 The validator runs on the decoded `WasmModule` before instantiation.
 It never modifies the module.
@@ -139,6 +143,7 @@ deterministic execution:
 - **ProofGrade** — no floats, no SIMD, no threads; strict determinism
 
 Checked at runtime before executing float/SIMD/atomic instructions.
+Feature-disabled proposals are rejected earlier during `Module::new`.
 
 ## Host Integration
 
@@ -147,7 +152,7 @@ When the runtime encounters an imported function call, it pauses and
 returns `ExecResult::HostCall`. The embedder dispatches via
 `linker.dispatch(instance, func_idx, args)` and resumes.
 
-The host closure receives `(&mut WasmInstance, &[Value])` and returns
+The host closure receives `(Caller<'_>, &[Value])` and returns
 `Result<Option<Value>, WasmError>`.
 
 ## Error Model
@@ -173,6 +178,10 @@ All limits are configurable via `Config`:
 | `max_call_depth` | 1,000 | Call stack depth |
 | `max_code_size` | 10 MB | Code section size |
 | `fuel` | 1,000,000 | Instruction budget |
+
+Module-level limits are enforced during `Module::new`. Execution limits such
+as `max_stack`, `max_call_depth`, `max_memory_pages`, and `max_table_size`
+are also enforced by the runtime during execution and growth operations.
 
 ## Safety
 

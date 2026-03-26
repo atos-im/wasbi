@@ -216,7 +216,7 @@ fn linker_unresolved_import_traps() {
         ExecResult::HostCall(0, _, _) => {
             // Dispatch with empty linker → ImportNotFound
             let linker = wasbi::linker::Linker::new();
-            match linker.dispatch(instance.as_inner_mut(), 0, &[]) {
+            match linker.dispatch(&mut instance, 0, &[]) {
                 Err(WasmError::ImportNotFound(_)) => {}
                 other => panic!("expected ImportNotFound, got {:?}", other),
             }

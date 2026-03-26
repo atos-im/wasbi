@@ -1,7 +1,7 @@
-use crate::wasm::decoder::{ExportKind, FuncTypeDef, GlobalDef, ImportKind, WasmModule};
+use crate::wasm::decoder::{ExportKind, FuncTypeDef, ImportKind, WasmModule};
 use crate::wasm::instance::{
     bytes_to_string, copy_function_from_module, exported_global_index,
-    exported_memory_index, exported_table_index, find_or_add_func_type, function_type,
+    exported_memory_index, exported_table_index, function_type,
     function_type_idx, nth_function_import,
 };
 use crate::wasm::linker::{
@@ -1009,7 +1009,9 @@ impl WastRunner {
         module.set_reject_multi_table(self.reject_multi_table);
         crate::wasm::validator::validate(&module)
             .map_err(|err| {
-                eprintln!("[DEBUG] validation error: {err:?}");
+                if self.verbose {
+                    eprintln!("[DEBUG] validation error: {err:?}");
+                }
                 RunnerError::new("validation", format!("{err:?}"))
             })?;
         Ok(module)

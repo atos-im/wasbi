@@ -60,11 +60,12 @@ fn engine_default_and_clone() {
 }
 
 #[test]
-fn module_inner_roundtrip() {
+fn module_surface_reports_counts() {
     let engine = Engine::default();
     let module = Module::new(&engine, HEADER).unwrap();
-    let raw = module.as_inner();
-    assert!(raw.get_exports().is_empty());
+    assert_eq!(module.import_count(), 0);
+    assert_eq!(module.export_count(), 0);
+    assert_eq!(module.function_count(), 0);
 }
 
 #[test]
@@ -162,5 +163,37 @@ fn wasm_error_layer_trap_variants() {
             "expected Trap for {:?}",
             trap
         );
+    }
+}
+
+#[test]
+fn config_limit_rejects_large_memory_module() {
+    let mut buf = Vec::from(HEADER);
+    buf.extend_from_slice(&[0x05, 0x03, 0x01, 0x00, 0x01]);
+
+    let engine = Engine::new(Config {
+        max_memory_pages: 0,
+        ..Config::default()
+    });
+
+    match Module::new(&engine, &buf) {
+        Err(WasmError::LimitExceeded("max_memory_pages")) => {}
+        Err(err) => panic!("expected max_memory_pages limit error, got {err}"),
+        Ok(_) => panic!("expected max_memory_pages limit error, got success"),
+    }
+}
+
+#[cfg(not(feature = "simd"))]
+#[test]
+fn simd_module_is_rejected_during_module_creation() {
+    let wasm = module_void_body(&[
+        0xFD, 0x0C, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x1A,
+    ]);
+    let engine = Engine::default();
+
+    match Module::new(&engine, &wasm) {
+        Err(WasmError::UnsupportedProposal) => {}
+        Err(err) => panic!("expected UnsupportedProposal, got {err}"),
+        Ok(_) => panic!("expected UnsupportedProposal, got success"),
     }
 }

@@ -32,6 +32,24 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --all-targets
       - run: cargo test --no-default-features
+      - run: cargo test --doc
+
+  fuzz-smoke:
+    name: Fuzz Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --manifest-path fuzz/Cargo.toml --bins
+
+  spec:
+    name: Spec Runner
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --manifest-path tools/wasm-spec-test/Cargo.toml
+      - run: cargo run --release --manifest-path tools/wasm-spec-test/Cargo.toml -- tools/wasm-spec-test/tests/spec
 
   fmt:
     name: Format

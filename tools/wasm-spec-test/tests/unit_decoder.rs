@@ -160,9 +160,9 @@ fn leb128_u64_overflow_rejected() {
 fn decode_minimal_module() {
     let bytes = b"\x00asm\x01\x00\x00\x00";
     let module = decode(bytes).expect("minimal module should decode");
-    assert_eq!(module.func_types.len(), 0);
-    assert_eq!(module.imports.len(), 0);
-    assert_eq!(module.exports.len(), 0);
+    assert_eq!(module.get_func_types().len(), 0);
+    assert_eq!(module.get_imports().len(), 0);
+    assert_eq!(module.get_exports().len(), 0);
 }
 
 #[test]
@@ -191,7 +191,7 @@ fn decode_rejects_wrong_version() {
 fn decode_module_with_empty_type_section() {
     let bytes = b"\x00asm\x01\x00\x00\x00\x01\x01\x00";
     let module = decode(bytes).expect("module with empty type section should decode");
-    assert_eq!(module.func_types.len(), 0);
+    assert_eq!(module.get_func_types().len(), 0);
 }
 
 #[test]
@@ -199,9 +199,10 @@ fn decode_module_with_one_func_type() {
     // Type section: 1 func type () -> ()
     let bytes = b"\x00asm\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00";
     let module = decode(bytes).expect("should decode");
-    assert_eq!(module.func_types.len(), 1);
-    assert_eq!(module.func_types[0].param_count, 0);
-    assert_eq!(module.func_types[0].result_count, 0);
+    let func_types = module.get_func_types();
+    assert_eq!(func_types.len(), 1);
+    assert_eq!(func_types[0].param_count, 0);
+    assert_eq!(func_types[0].result_count, 0);
 }
 
 // ─── Module with memory section ─────────────────────────────────────────────
@@ -210,8 +211,8 @@ fn decode_module_with_one_func_type() {
 fn decode_module_with_memory() {
     let bytes = b"\x00asm\x01\x00\x00\x00\x05\x03\x01\x00\x01";
     let module = decode(bytes).expect("should decode");
-    assert!(module.has_memory);
-    assert_eq!(module.memory_min_pages, 1);
+    assert!(module.has_memory());
+    assert_eq!(module.memory_min_pages(), 1);
 }
 
 // ─── Module with export section ─────────────────────────────────────────────
@@ -225,7 +226,7 @@ fn decode_module_with_export() {
     bytes.extend_from_slice(b"\x07\x05\x01\x01f\x00\x00"); // export "f" -> func 0
     bytes.extend_from_slice(b"\x0a\x04\x01\x02\x00\x0b"); // code section
     let module = decode(&bytes).expect("should decode");
-    assert_eq!(module.exports.len(), 1);
+    assert_eq!(module.get_exports().len(), 1);
 }
 
 // ─── Invalid section ordering ───────────────────────────────────────────────
@@ -286,5 +287,5 @@ fn decode_accepts_custom_section() {
     bytes.extend_from_slice(b"\x00asm\x01\x00\x00\x00");
     bytes.extend_from_slice(b"\x00\x05\x04test");
     let module = decode(&bytes).expect("custom section should be accepted");
-    assert_eq!(module.functions.len(), 0);
+    assert_eq!(module.get_functions().len(), 0);
 }

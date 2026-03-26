@@ -83,6 +83,7 @@ impl Default for GcStore {
 pub(crate) struct FuelState {
     pub(crate) fuel: u64,
     pub(crate) finished: bool,
+    pub(crate) fuel_costs: crate::fuel::FuelCosts,
 }
 
 impl Default for FuelState {
@@ -90,16 +91,39 @@ impl Default for FuelState {
         Self {
             fuel: 0,
             finished: false,
+            fuel_costs: crate::fuel::FuelCosts::default(),
         }
     }
 }
 
 impl FuelState {
-    /// Create a new fuel state with the given budget.
-    pub(crate) fn new(fuel: u64) -> Self {
+    /// Create a new fuel state with the given budget and cost model.
+    pub(crate) fn new(fuel: u64, fuel_costs: crate::fuel::FuelCosts) -> Self {
         Self {
             fuel,
             finished: false,
+            fuel_costs,
         }
+    }
+
+    /// Consume fuel for a basic instruction. Returns false if out of fuel.
+    pub(crate) fn consume(&mut self) -> bool {
+        if self.fuel < self.fuel_costs.base {
+            return false;
+        }
+        self.fuel -= self.fuel_costs.base;
+        true
+    }
+
+    /// Consume a variable amount of fuel. Returns false if out of fuel.
+    pub(crate) fn consume_extra(&mut self, amount: u64) -> bool {
+        if amount == 0 {
+            return true;
+        }
+        if self.fuel < amount {
+            return false;
+        }
+        self.fuel -= amount;
+        true
     }
 }

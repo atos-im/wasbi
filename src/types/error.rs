@@ -29,6 +29,7 @@ pub enum WasmError {
     TooManyImports,
 
     // ── Validation errors ───────────────────────────────────────────────
+    LimitExceeded(&'static str),
     TypeMismatch,
     InvalidBlockType,
     DuplicateExport,
@@ -90,7 +91,8 @@ impl WasmError {
             | Self::TooManyImports => ErrorLayer::Decode,
 
             // Validation
-            Self::TypeMismatch
+            Self::LimitExceeded(_)
+            | Self::TypeMismatch
             | Self::InvalidBlockType
             | Self::DuplicateExport
             | Self::ConstExprRequired
@@ -138,6 +140,7 @@ impl core::fmt::Display for WasmError {
             Self::CodeTooLarge => write!(f, "code section too large"),
             Self::TooManyFunctions => write!(f, "too many functions"),
             Self::TooManyImports => write!(f, "too many imports"),
+            Self::LimitExceeded(limit) => write!(f, "resource limit exceeded: {limit}"),
             Self::TypeMismatch => write!(f, "type mismatch"),
             Self::InvalidBlockType => write!(f, "invalid block type"),
             Self::DuplicateExport => write!(f, "duplicate export name"),

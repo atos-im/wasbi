@@ -15,6 +15,7 @@ gc = []
 exceptions = []
 threads = []
 memory64 = []
+spec-test-internals = []
 
 [dependencies]
 libm = "0.2"

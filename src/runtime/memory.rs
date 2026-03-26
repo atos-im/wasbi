@@ -287,6 +287,11 @@ pub(super) fn execute_memory(inst: &mut WasmInstance, opcode: u8) -> ExecResult 
             let old_pages = (msz / page_size) as u32;
             let new_pages = old_pages.saturating_add(delta);
             // Check both the module's declared max and the global hard limit
+            let config_max = if page_size == 0 {
+                0
+            } else {
+                (inst.max_memory_pages * WASM_PAGE_SIZE) / page_size
+            };
             let module_max = if mi < inst.module.memories.len()
                 && inst.module.memories[mi].max_pages != u32::MAX
             {
@@ -301,7 +306,8 @@ pub(super) fn execute_memory(inst: &mut WasmInstance, opcode: u8) -> ExecResult 
                 let max_bytes = MAX_MEMORY_PAGES * WASM_PAGE_SIZE;
                 max_bytes / page_size
             };
-            if new_pages as usize > module_max {
+            let effective_max = module_max.min(config_max);
+            if new_pages as usize > effective_max {
                 // Failure: push -1
                 if is_mem64 {
                     try_exec!(inst.push(Value::I64(-1)));
@@ -309,6 +315,11 @@ pub(super) fn execute_memory(inst: &mut WasmInstance, opcode: u8) -> ExecResult 
                     try_exec!(inst.push(Value::I32(-1)));
                 }
             } else {
+                // Charge fuel proportional to actual growth (only on success)
+                let extra = inst.fuel_state.fuel_costs.memory_grow_cost(delta as u64);
+                if !inst.fuel_state.consume_extra(extra) {
+                    return ExecResult::OutOfFuel;
+                }
                 let new_size = (new_pages as usize).saturating_mul(page_size);
                 if mi < inst.memory_store.memories.len() {
                     inst.memory_store.memories[mi].resize(new_size, 0);

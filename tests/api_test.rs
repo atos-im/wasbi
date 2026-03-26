@@ -274,7 +274,7 @@ fn linker_host_function() {
         ExecResult::HostCall(func_idx, ref args, count) => {
             // Manually dispatch via linker
             let ret = linker
-                .dispatch(instance.as_inner_mut(), func_idx, &args[..count as usize])
+                .dispatch(&mut instance, func_idx, &args[..count as usize])
                 .unwrap();
             match instance.resume(ret) {
                 ExecResult::Returned(Value::I32(99)) => {}
@@ -344,7 +344,7 @@ fn linker_run_with_linker() {
             // Re-dispatch: first resume with the linker result, then run_with_linker handles the rest
             let ret = linker
                 .dispatch(
-                    instance.as_inner_mut(),
+                    &mut instance,
                     match result {
                         ExecResult::HostCall(idx, _, _) => idx,
                         _ => unreachable!(),
@@ -388,7 +388,5 @@ fn instance_inner_access() {
     let module = Module::new(&engine, &module_returning_42()).unwrap();
     let instance = Instance::new(module, &engine).unwrap();
 
-    // Escape hatch should provide access to raw WasmInstance
-    let raw = instance.as_inner();
-    assert!(!raw.is_finished());
+    assert!(!instance.is_finished());
 }

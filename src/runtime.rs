@@ -29,6 +29,7 @@ mod simd;
 #[path = "runtime/stores.rs"]
 mod stores;
 
+use crate::config::Config;
 use crate::decoder::{ImportKind, WasmModule};
 use crate::types::*;
 use alloc::vec;
@@ -251,6 +252,7 @@ pub struct WasmInstance {
     pub(crate) module: WasmModule,
     pub(crate) stack: Vec<Value>,
     pub(crate) stack_ptr: usize,
+    pub(crate) max_stack_height: usize,
     pub(crate) locals: Vec<Value>,
     pub(crate) global_store: GlobalStore,
     pub(crate) table_store: TableStore,
@@ -263,9 +265,12 @@ pub struct WasmInstance {
     pub(crate) pc: usize,
     pub(crate) call_stack: Vec<CallFrame>,
     pub(crate) call_depth: usize,
+    pub(crate) max_call_depth: usize,
     /// Block stack for control flow within the current function.
     block_stack: Vec<BlockFrame>,
     block_depth: usize,
+    pub(crate) max_memory_pages: usize,
+    pub(crate) max_table_elements: usize,
     /// Per-instance runtime class controlling which features are allowed.
     pub(crate) runtime_class: RuntimeClass,
     /// Storage for legacy EH exception values (for rethrow). Each entry is one caught exception's values.
@@ -278,7 +283,16 @@ impl WasmInstance {
     /// Create a new instance from a decoded module with the given fuel budget.
     /// Create a new instance with the default runtime class (ProofGrade).
     pub fn new(module: WasmModule, fuel: u64) -> Result<Self, WasmError> {
-        Self::with_class(module, fuel, DEFAULT_RUNTIME_CLASS)
+        Self::with_limits(
+            module,
+            fuel,
+            DEFAULT_RUNTIME_CLASS,
+            MAX_STACK,
+            MAX_CALL_DEPTH,
+            MAX_MEMORY_PAGES,
+            MAX_TABLE_SIZE,
+            crate::fuel::FuelCosts::default(),
+        )
     }
 
     /// Create a new instance with a specific runtime class.
@@ -289,6 +303,42 @@ impl WasmInstance {
         module: WasmModule,
         fuel: u64,
         runtime_class: RuntimeClass,
+    ) -> Result<Self, WasmError> {
+        Self::with_limits(
+            module,
+            fuel,
+            runtime_class,
+            MAX_STACK,
+            MAX_CALL_DEPTH,
+            MAX_MEMORY_PAGES,
+            MAX_TABLE_SIZE,
+            crate::fuel::FuelCosts::default(),
+        )
+    }
+
+    /// Create a new instance using the embedder's full engine configuration.
+    pub fn with_config(module: WasmModule, config: &Config) -> Result<Self, WasmError> {
+        Self::with_limits(
+            module,
+            config.fuel,
+            config.runtime_class,
+            config.max_stack,
+            config.max_call_depth,
+            config.max_memory_pages,
+            config.max_table_size,
+            config.fuel_costs.clone(),
+        )
+    }
+
+    fn with_limits(
+        module: WasmModule,
+        fuel: u64,
+        runtime_class: RuntimeClass,
+        max_stack_height: usize,
+        max_call_depth: usize,
+        max_memory_pages: usize,
+        max_table_elements: usize,
+        fuel_costs: crate::fuel::FuelCosts,
     ) -> Result<Self, WasmError> {
         // Initialize all memories from module.memories (includes imports + local defs)
         let mut memories: Vec<Vec<u8>> = Vec::with_capacity(module.memories.len().max(1));
@@ -431,8 +481,9 @@ impl WasmInstance {
 
         let mut inst = WasmInstance {
             module,
-            stack: vec![Value::I32(0); MAX_STACK],
+            stack: vec![Value::I32(0); max_stack_height],
             stack_ptr: 0,
+            max_stack_height,
             locals: vec![Value::I32(0); MAX_TOTAL_LOCALS],
             global_store: GlobalStore {
                 global_aliases: vec![None; globals.len()],
@@ -450,12 +501,15 @@ impl WasmInstance {
                 memory_sizes,
             },
             gc_store: GcStore::default(),
-            fuel_state: FuelState::new(fuel),
+            fuel_state: FuelState::new(fuel, fuel_costs),
             pc: 0,
-            call_stack: vec![CallFrame::zero(); MAX_CALL_DEPTH],
+            call_stack: vec![CallFrame::zero(); max_call_depth],
             call_depth: 0,
+            max_call_depth,
             block_stack: vec![BlockFrame::zero(); MAX_BLOCK_DEPTH],
             block_depth: 0,
+            max_memory_pages,
+            max_table_elements,
             runtime_class,
             legacy_exception_store: Vec::new(),
             legacy_exception_free: Vec::new(),
@@ -583,10 +637,10 @@ impl WasmInstance {
 
     // ─── Stack operations ───────────────────────────────────────────────
 
-    // INVARIANT: stack_ptr <= MAX_STACK is enforced by push (bounds check before write),
+    // INVARIANT: stack_ptr <= stack.len() is enforced by push (bounds check before write),
     // and stack_ptr > 0 is enforced by pop (underflow check before decrement).
     fn push(&mut self, val: Value) -> Result<(), WasmError> {
-        if self.stack_ptr >= MAX_STACK {
+        if self.stack_ptr >= self.max_stack_height {
             return Err(WasmError::StackOverflow);
         }
         self.stack[self.stack_ptr] = val;
@@ -1012,7 +1066,7 @@ impl WasmInstance {
 
         let total_locals = param_count + declared_local_count;
 
-        if self.call_depth >= MAX_CALL_DEPTH {
+        if self.call_depth >= self.max_call_depth {
             return Err(WasmError::CallStackOverflow);
         }
 
@@ -1400,13 +1454,12 @@ impl WasmInstance {
 
     /// Execute one instruction, consuming fuel.
     // INVARIANT: fuel is decremented before executing each instruction, not after.
-    // This ensures OutOfFuel is returned with fuel==0 before any work is done,
-    // and that every executed instruction costs exactly one fuel unit.
+    // This ensures OutOfFuel is returned before any work is done.
+    // Base cost is charged here; bulk/call/simd operations charge extra via consume_extra().
     fn step(&mut self) -> ExecResult {
-        if self.fuel_state.fuel == 0 {
+        if !self.fuel_state.consume() {
             return ExecResult::OutOfFuel;
         }
-        self.fuel_state.fuel -= 1;
 
         // Check if we've run past the end of the current function
         if self.call_depth > 0 {
@@ -1818,7 +1871,13 @@ impl WasmInstance {
                 }
             }
             0x10 => {
-                // call
+                // call — extra fuel for function invocation overhead
+                if !self
+                    .fuel_state
+                    .consume_extra(self.fuel_state.fuel_costs.call_extra())
+                {
+                    return ExecResult::OutOfFuel;
+                }
                 let func_idx = try_exec!(self.read_leb128_u32());
                 if (func_idx as usize) < self.module.func_import_count() {
                     return match self.handle_import_call(func_idx) {
@@ -1833,6 +1892,12 @@ impl WasmInstance {
 
             0x12 => {
                 // return_call (tail call proposal): tail-call optimization
+                if !self
+                    .fuel_state
+                    .consume_extra(self.fuel_state.fuel_costs.call_extra())
+                {
+                    return ExecResult::OutOfFuel;
+                }
                 let func_idx = try_exec!(self.read_leb128_u32());
 
                 // Get the number of parameters the target function expects
@@ -1893,6 +1958,12 @@ impl WasmInstance {
             }
             0x13 => {
                 // return_call_indirect (tail call proposal)
+                if !self
+                    .fuel_state
+                    .consume_extra(self.fuel_state.fuel_costs.call_extra())
+                {
+                    return ExecResult::OutOfFuel;
+                }
                 let type_idx = try_exec!(self.read_leb128_u32());
                 let table_idx = try_exec!(self.read_leb128_u32()) as usize;
                 let elem_idx = try_exec!(self.pop_i32()) as usize;
@@ -1981,6 +2052,12 @@ impl WasmInstance {
 
             0x14 => {
                 // call_ref (typed function references proposal)
+                if !self
+                    .fuel_state
+                    .consume_extra(self.fuel_state.fuel_costs.call_extra())
+                {
+                    return ExecResult::OutOfFuel;
+                }
                 let _type_idx = try_exec!(self.read_leb128_u32());
                 let func_ref = try_exec!(self.pop_i32());
                 if func_ref < 0 {
@@ -1999,6 +2076,12 @@ impl WasmInstance {
             }
             0x15 => {
                 // return_call_ref (typed function references proposal)
+                if !self
+                    .fuel_state
+                    .consume_extra(self.fuel_state.fuel_costs.call_extra())
+                {
+                    return ExecResult::OutOfFuel;
+                }
                 let type_idx = try_exec!(self.read_leb128_u32());
                 let func_ref_val = try_exec!(self.pop());
                 let func_ref = match func_ref_val {
@@ -2073,6 +2156,12 @@ impl WasmInstance {
 
             0x11 => {
                 // call_indirect
+                if !self
+                    .fuel_state
+                    .consume_extra(self.fuel_state.fuel_costs.call_extra())
+                {
+                    return ExecResult::OutOfFuel;
+                }
                 let type_idx = try_exec!(self.read_leb128_u32());
                 let table_idx = try_exec!(self.read_leb128_u32()) as usize;
                 let elem_idx = try_exec!(self.pop_i32()) as usize;
@@ -2380,6 +2469,12 @@ impl WasmInstance {
             // ── 0xFD prefix: SIMD (v128) (see runtime/simd.rs) ───
             #[cfg(feature = "simd")]
             0xFD => {
+                if !self
+                    .fuel_state
+                    .consume_extra(self.fuel_state.fuel_costs.simd_extra())
+                {
+                    return ExecResult::OutOfFuel;
+                }
                 return simd::execute_simd(self);
             }
             #[cfg(not(feature = "simd"))]

@@ -17,6 +17,8 @@ Wasbi is a lightweight and self-contained WebAssembly interpreter with a focus o
 - Built-in fuel metering for execution budgets.
 - RuntimeClass tiers for deterministic execution (BestEffort / ReplayGrade / ProofGrade).
 - Modular proposal support — SIMD, GC, exception handling, threads, memory64 each behind a Cargo feature gate.
+- Engine `Config` is enforced during module load, instantiation, and runtime growth operations.
+- Feature-disabled proposals are rejected during `Module::new`, not only after execution starts.
 - Layered error model — decode, validation, instantiation, and trap errors classified via `WasmError::layer()`.
 - Full WebAssembly spec compliance: 444/444 official spec test files passing (78,346 assertions).
 
@@ -75,14 +77,13 @@ linker
         Ok(Some(Value::I64(42)))
     });
 
-// Run with automatic host call dispatch
+// Run with explicit host call dispatch
+let mut result = instance.call("main", &[]);
 loop {
-    match instance.call("main", &[]) {
+    match result {
         ExecResult::HostCall(idx, ref args, count) => {
-            let ret = linker.dispatch(
-                instance.as_inner_mut(), idx, &args[..count as usize]
-            )?;
-            instance.resume(ret);
+            let ret = linker.dispatch(&mut instance, idx, &args[..count as usize])?;
+            result = instance.resume(ret);
         }
         ExecResult::Returned(_) | ExecResult::Ok => break,
         ExecResult::Trap(err) => return Err(err),
@@ -104,6 +105,11 @@ config.max_memory_pages = 256; // 16 MiB max
 
 let engine = Engine::new(config);
 ```
+
+`max_functions`, `max_locals`, `max_imports`, `max_exports`, `max_memory_pages`,
+`max_table_size`, `max_globals`, `max_data_segments`, and `max_element_segments`
+are enforced during `Module::new`. `max_stack`, `max_call_depth`,
+`max_memory_pages`, and `max_table_size` are also enforced by the runtime.
 
 ## RuntimeClass
 
@@ -228,6 +234,22 @@ All resource limits are configurable via `Config`:
 - [Versioning Policy](docs/SEMVER.md) -- semver, MSRV, compatibility rules
 - [Contributing](docs/CONTRIBUTING.md) -- project structure, invariants, release checklist
 - [Security Policy](SECURITY.md) -- vulnerability reporting
+- [Spec Runner](tools/wasm-spec-test/README.md) -- official WebAssembly testsuite harness used for the 444/444 compliance claim
+
+## Verification
+
+Run the crate tests:
+
+```bash
+cargo test
+```
+
+Run the official spec runner:
+
+```bash
+cargo test --manifest-path tools/wasm-spec-test/Cargo.toml
+cargo run --release --manifest-path tools/wasm-spec-test/Cargo.toml -- tools/wasm-spec-test/tests/spec
+```
 
 ## License
 

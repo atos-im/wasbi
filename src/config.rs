@@ -1,5 +1,6 @@
 //! Engine configuration.
 
+use crate::fuel::FuelCosts;
 use crate::types::{
     RuntimeClass, DEFAULT_RUNTIME_CLASS, MAX_CALL_DEPTH, MAX_CODE_SIZE, MAX_DATA_SEGMENTS,
     MAX_ELEMENT_SEGMENTS, MAX_EXPORTS, MAX_FUNCTIONS, MAX_GLOBALS, MAX_IMPORTS, MAX_LOCALS,
@@ -39,6 +40,8 @@ pub struct Config {
     pub fuel: u64,
     /// Runtime class controlling which WASM features are allowed.
     pub runtime_class: RuntimeClass,
+    /// Fuel cost model for metered execution.
+    pub fuel_costs: FuelCosts,
 }
 
 impl Default for Config {
@@ -58,6 +61,7 @@ impl Default for Config {
             max_element_segments: MAX_ELEMENT_SEGMENTS,
             fuel: 1_000_000,
             runtime_class: DEFAULT_RUNTIME_CLASS,
+            fuel_costs: FuelCosts::default(),
         }
     }
 }

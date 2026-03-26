@@ -110,7 +110,7 @@ fn host_call_add_via_linker() {
     match instance.call("call_add", &[]) {
         ExecResult::HostCall(idx, ref args, count) => {
             let ret = linker
-                .dispatch(instance.as_inner_mut(), idx, &args[..count as usize])
+                .dispatch(&mut instance, idx, &args[..count as usize])
                 .unwrap();
             match instance.resume(ret) {
                 ExecResult::Returned(Value::I32(42)) => {}
@@ -169,10 +169,10 @@ fn host_call_with_memory_access() {
     let mut instance = Instance::new(module, &engine).unwrap();
 
     let mut linker = Linker::new();
-    linker.func_wrap("env", "read_mem", |inst, args| {
+    linker.func_wrap("env", "read_mem", |caller, args| {
         let ptr = args[0].as_i32() as usize;
         let len = args[1].as_i32() as usize;
-        let mem = inst.get_memory(0).unwrap();
+        let mem = caller.memory(0).unwrap();
         if ptr + len <= mem.len() {
             let val = i32::from_le_bytes([mem[ptr], mem[ptr + 1], mem[ptr + 2], mem[ptr + 3]]);
             Ok(Some(Value::I32(val)))
@@ -184,7 +184,7 @@ fn host_call_with_memory_access() {
     match instance.call("f", &[]) {
         ExecResult::HostCall(idx, ref args, count) => {
             let ret = linker
-                .dispatch(instance.as_inner_mut(), idx, &args[..count as usize])
+                .dispatch(&mut instance, idx, &args[..count as usize])
                 .unwrap();
             match instance.resume(ret) {
                 ExecResult::Returned(Value::I32(42)) => {}
@@ -231,8 +231,8 @@ fn host_call_modifies_instance_state() {
     let mut instance = Instance::new(module, &engine).unwrap();
 
     let mut linker = Linker::new();
-    linker.func_wrap("env", "exit", |inst, _args| {
-        inst.set_finished(true);
+    linker.func_wrap("env", "exit", |mut caller, _args| {
+        caller.set_finished(true);
         Ok(None)
     });
 
@@ -240,10 +240,10 @@ fn host_call_modifies_instance_state() {
     match instance.call("f", &[]) {
         ExecResult::HostCall(idx, ref args, count) => {
             let ret = linker
-                .dispatch(instance.as_inner_mut(), idx, &args[..count as usize])
+                .dispatch(&mut instance, idx, &args[..count as usize])
                 .unwrap();
             let _ = instance.resume(ret);
-            assert!(instance.as_inner().is_finished());
+            assert!(instance.is_finished());
         }
         other => panic!("expected HostCall, got {:?}", other),
     }

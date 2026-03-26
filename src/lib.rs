@@ -10,17 +10,15 @@
 //! - [`linker`] — Host function registration (includes re-exported linker utilities)
 //! - [`prelude`] — Convenience re-exports
 //!
-//! ## Internal Modules
+//! ## Advanced APIs
 //!
-//! The following modules are exported for backward compatibility and advanced use.
-//! Their APIs may change between minor versions:
+//! The following modules are public for advanced integrations and tooling:
 //! - [`decoder`] — Low-level binary decoder
 //! - [`validator`] — Low-level validator
-//! - [`runtime`] — Low-level runtime types (`WasmInstance`, `ExecResult`)
 //! - [`types`] — Value types, error types, index types
-//! - [`store`] — Cross-instance state sharing utilities
-//! - [`instance_utils`] — Module query utilities
-//! - [`linker_utils`] — Cross-module type checking utilities
+//!
+//! Additional low-level engine internals are available only behind the hidden
+//! `spec-test-internals` feature for the in-repository spec runner.
 
 #![no_std]
 // Allow indexing loops in the interpreter — the patterns are intentional
@@ -44,23 +42,54 @@ extern crate alloc;
 // ── Public API layer ────────────────────────────────────────────────────
 pub mod config;
 pub mod engine;
+pub mod fuel;
 pub mod instance;
-pub mod module;
-
-// ── Internal engine modules (stable for backward compat) ────────────────
-pub mod decoder;
-pub mod instance_utils;
 pub mod linker;
-pub mod linker_utils;
-pub mod runtime;
-pub mod store;
+pub mod module;
 pub mod types;
+
+// ── Advanced and internal engine modules ────────────────────────────────
+pub mod decoder;
+#[allow(dead_code)]
+pub(crate) mod instance_utils;
+#[allow(dead_code)]
+pub(crate) mod linker_utils;
+#[allow(dead_code)]
+pub(crate) mod runtime;
+#[allow(dead_code)]
+pub(crate) mod store;
 pub mod validator;
+
+/// Hidden internal re-exports for the in-repository spec runner.
+///
+/// This surface is intentionally excluded from the default public API and may
+/// change without notice. External embedders should prefer [`module`],
+/// [`instance`], and [`linker`].
+#[cfg(feature = "spec-test-internals")]
+#[doc(hidden)]
+pub mod internal {
+    pub mod instance {
+        pub use crate::instance_utils::*;
+    }
+
+    pub mod linker {
+        pub use crate::linker_utils::*;
+    }
+
+    pub mod runtime {
+        pub use crate::runtime::*;
+    }
+
+    pub mod store {
+        pub use crate::store::*;
+    }
+}
 
 /// Convenience re-exports for the most commonly used types.
 pub mod prelude {
     pub use crate::config::Config;
     pub use crate::engine::Engine;
+    pub use crate::fuel::FuelCosts;
     pub use crate::instance::Instance;
     pub use crate::linker::Linker;
     pub use crate::module::Module;

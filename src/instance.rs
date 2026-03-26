@@ -21,9 +21,7 @@ pub struct Instance {
 impl Instance {
     /// Instantiate a module with the engine's configuration.
     pub fn new(module: Module, engine: &Engine) -> Result<Self, WasmError> {
-        let config = engine.config();
-        let inner =
-            WasmInstance::with_class(module.into_inner(), config.fuel, config.runtime_class)?;
+        let inner = WasmInstance::with_config(module.into_inner(), engine.config())?;
         Ok(Self { inner })
     }
 
@@ -130,18 +128,8 @@ impl Instance {
 
     // ── Internal access ─────────────────────────────────────────────────
 
-    /// Consume the `Instance` and return the underlying `WasmInstance`.
-    pub fn into_inner(self) -> WasmInstance {
-        self.inner
-    }
-
-    /// Borrow the underlying `WasmInstance`.
-    pub fn as_inner(&self) -> &WasmInstance {
-        &self.inner
-    }
-
     /// Mutably borrow the underlying `WasmInstance`.
-    pub fn as_inner_mut(&mut self) -> &mut WasmInstance {
+    pub(crate) fn as_inner_mut(&mut self) -> &mut WasmInstance {
         &mut self.inner
     }
 }

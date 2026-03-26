@@ -13,26 +13,88 @@ use crate::decoder::ImportKind;
 use crate::runtime::{ExecResult, WasmInstance};
 use crate::types::{Value, WasmError};
 
-// Re-export the original linker utilities for backward compatibility.
-pub use crate::linker_utils::*;
+/// Narrow host-side view into the running instance during an import call.
+pub struct Caller<'a> {
+    instance: &'a mut WasmInstance,
+}
+
+impl<'a> Caller<'a> {
+    fn new(instance: &'a mut WasmInstance) -> Self {
+        Self { instance }
+    }
+
+    /// Read the remaining fuel budget.
+    pub fn fuel(&self) -> u64 {
+        self.instance.get_fuel()
+    }
+
+    /// Replace the remaining fuel budget.
+    pub fn set_fuel(&mut self, fuel: u64) {
+        self.instance.set_fuel(fuel);
+    }
+
+    /// Whether execution has finished.
+    pub fn is_finished(&self) -> bool {
+        self.instance.is_finished()
+    }
+
+    /// Mark the instance as finished.
+    pub fn set_finished(&mut self, finished: bool) {
+        self.instance.set_finished(finished);
+    }
+
+    /// Read a linear memory as a slice.
+    pub fn memory(&self, idx: usize) -> Option<&[u8]> {
+        self.instance
+            .get_memory(idx)
+            .map(|memory| memory.as_slice())
+    }
+
+    /// Mutably borrow a linear memory as a slice.
+    pub fn memory_mut(&mut self, idx: usize) -> Option<&mut [u8]> {
+        self.instance
+            .get_memory_mut(idx)
+            .map(|memory| memory.as_mut_slice())
+    }
+
+    /// Read the current byte length of a linear memory.
+    pub fn memory_size(&self, idx: usize) -> Option<usize> {
+        self.instance.get_memory_size(idx)
+    }
+
+    /// Read a global value.
+    pub fn global(&self, idx: usize) -> Option<Value> {
+        self.instance.get_global(idx)
+    }
+
+    /// Update a global value.
+    pub fn set_global(&mut self, idx: usize, value: Value) {
+        self.instance.set_global(idx, value);
+    }
+
+    /// Read a table as a slice.
+    pub fn table(&self, idx: usize) -> Option<&[Option<u32>]> {
+        self.instance.get_table(idx).map(|table| table.as_slice())
+    }
+}
 
 /// A host function that can be called from WASM.
 ///
-/// Receives a mutable reference to the running [`WasmInstance`] (for memory
-/// access) and the arguments popped from the WASM stack. Returns an optional
-/// value to push back, or an error to trap.
-pub type HostFn = Box<dyn Fn(&mut WasmInstance, &[Value]) -> Result<Option<Value>, WasmError>>;
+/// Receives a narrow [`Caller`] for memory/global/fuel access and the arguments
+/// popped from the WASM stack. Returns an optional value to push back, or an
+/// error to trap.
+pub type HostFn = Box<dyn for<'a> Fn(Caller<'a>, &[Value]) -> Result<Option<Value>, WasmError>>;
 
 /// Registers host functions and resolves WASM imports.
 ///
 /// # Example
 ///
-/// ```ignore
+/// ```
 /// use wasbi::prelude::*;
 /// use wasbi::linker::Linker;
 ///
 /// let mut linker = Linker::new();
-/// linker.func_wrap("env", "add", |_inst, args| {
+/// linker.func_wrap("env", "add", |_caller, args| {
 ///     let a = args[0].as_i32();
 ///     let b = args[1].as_i32();
 ///     Ok(Some(Value::I32(a + b)))
@@ -63,7 +125,7 @@ impl Linker {
         &mut self,
         module_name: &str,
         field_name: &str,
-        func: impl Fn(&mut WasmInstance, &[Value]) -> Result<Option<Value>, WasmError> + 'static,
+        func: impl for<'a> Fn(Caller<'a>, &[Value]) -> Result<Option<Value>, WasmError> + 'static,
     ) -> &mut Self {
         self.bindings.push(Binding {
             module_name: String::from(module_name),
@@ -78,6 +140,15 @@ impl Linker {
     ///
     /// `func_idx` is the WASM function index of the imported function.
     pub fn dispatch(
+        &self,
+        instance: &mut crate::instance::Instance,
+        func_idx: u32,
+        args: &[Value],
+    ) -> Result<Option<Value>, WasmError> {
+        self.dispatch_raw(instance.as_inner_mut(), func_idx, args)
+    }
+
+    fn dispatch_raw(
         &self,
         instance: &mut WasmInstance,
         func_idx: u32,
@@ -112,7 +183,7 @@ impl Linker {
             if binding.module_name.as_bytes() == mod_name
                 && binding.field_name.as_bytes() == field_name
             {
-                return (binding.func)(instance, args);
+                return (binding.func)(Caller::new(instance), args);
             }
         }
 
@@ -138,7 +209,7 @@ impl crate::instance::Instance {
             match result {
                 ExecResult::HostCall(func_idx, ref args, arg_count) => {
                     let args = &args[..arg_count as usize];
-                    match linker.dispatch(self.as_inner_mut(), func_idx, args) {
+                    match linker.dispatch_raw(self.as_inner_mut(), func_idx, args) {
                         Ok(ret) => {
                             let resumed = self.resume(ret);
                             match resumed {

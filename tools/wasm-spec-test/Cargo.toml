@@ -7,5 +7,5 @@ description = "Host-side WebAssembly spec testsuite runner for the wasbi engine"
 [dependencies]
 anyhow = "1"
 libm = "0.2"
-wasbi = { path = "../.." }
+wasbi = { path = "../..", features = ["spec-test-internals"] }
 wast = { version = "228.0.0", features = ["wasm-module"] }

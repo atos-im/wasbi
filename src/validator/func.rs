@@ -1,6 +1,8 @@
 //! Function body validation: stack-based type checking per the WebAssembly specification.
 
-use crate::decoder::{FuncDef, FuncTypeDef, GcTypeDef, ImportKind, StorageType, WasmModule};
+use crate::decoder::{FuncDef, FuncTypeDef, ImportKind, WasmModule};
+#[cfg(feature = "gc")]
+use crate::decoder::{GcTypeDef, StorageType};
 use crate::types::{ValType, WasmError, MAX_LOCALS};
 use alloc::collections::BTreeSet;
 use alloc::vec;
@@ -589,36 +591,121 @@ impl<'a> Validator<'a> {
                 }
                 // ── try (legacy exception handling) ──
                 0x06 => {
-                    let (params, results) = self.read_block_type()?;
-                    for i in (0..params.len()).rev() {
-                        self.pop_expect(params[i])?;
+                    #[cfg(not(feature = "exceptions"))]
+                    {
+                        return Err(WasmError::UnsupportedProposal);
                     }
-                    self.push_ctrl(0x06, params, results);
+                    #[cfg(feature = "exceptions")]
+                    {
+                        let (params, results) = self.read_block_type()?;
+                        for i in (0..params.len()).rev() {
+                            self.pop_expect(params[i])?;
+                        }
+                        self.push_ctrl(0x06, params, results);
+                    }
                 }
                 // ── catch (legacy) ──
                 0x07 => {
-                    let tag_idx = self.read_u32()?;
-                    // catch is only valid inside a try block (0x06) or after catch/catch_all
-                    if let Some(frame) = self.ctrl_stack.last() {
-                        if !matches!(frame.opcode, 0x06 | 0x07 | 0x19) {
+                    #[cfg(not(feature = "exceptions"))]
+                    {
+                        return Err(WasmError::UnsupportedProposal);
+                    }
+                    #[cfg(feature = "exceptions")]
+                    {
+                        let tag_idx = self.read_u32()?;
+                        // catch is only valid inside a try block (0x06) or after catch/catch_all
+                        if let Some(frame) = self.ctrl_stack.last() {
+                            if !matches!(frame.opcode, 0x06 | 0x07 | 0x19) {
+                                return Err(WasmError::InvalidSection);
+                            }
+                        } else {
                             return Err(WasmError::InvalidSection);
                         }
-                    } else {
-                        return Err(WasmError::InvalidSection);
+                        let frame = self.pop_ctrl()?;
+                        let end_types = frame.end_types.clone();
+                        self.push_ctrl(0x07, Vec::new(), end_types);
+                        // Push tag parameter types onto the stack for the handler
+                        let tag_import_count = self
+                            .module
+                            .imports
+                            .iter()
+                            .filter(|imp| matches!(imp.kind, ImportKind::Tag(_)))
+                            .count();
+                        let total_tags = tag_import_count + self.module.tag_types.len();
+                        if (tag_idx as usize) < total_tags {
+                            let type_idx = if (tag_idx as usize) < tag_import_count {
+                                let mut ti = 0u32;
+                                let mut found = None;
+                                for imp in &self.module.imports {
+                                    if let ImportKind::Tag(tidx) = imp.kind {
+                                        if ti == tag_idx {
+                                            found = Some(tidx);
+                                            break;
+                                        }
+                                        ti += 1;
+                                    }
+                                }
+                                found
+                            } else {
+                                let local_idx = tag_idx as usize - tag_import_count;
+                                self.module.tag_types.get(local_idx).copied()
+                            };
+                            if let Some(tidx) = type_idx {
+                                if (tidx as usize) < self.module.func_types.len() {
+                                    let ft = &self.module.func_types[tidx as usize];
+                                    for i in 0..ft.param_count as usize {
+                                        self.push_val(ft.params[i]);
+                                    }
+                                }
+                            }
+                        }
                     }
-                    let frame = self.pop_ctrl()?;
-                    let end_types = frame.end_types.clone();
-                    self.push_ctrl(0x07, Vec::new(), end_types);
-                    // Push tag parameter types onto the stack for the handler
-                    let tag_import_count = self
-                        .module
-                        .imports
-                        .iter()
-                        .filter(|imp| matches!(imp.kind, ImportKind::Tag(_)))
-                        .count();
-                    let total_tags = tag_import_count + self.module.tag_types.len();
-                    if (tag_idx as usize) < total_tags {
+                }
+                // ── rethrow (legacy) ──
+                0x09 => {
+                    #[cfg(not(feature = "exceptions"))]
+                    {
+                        return Err(WasmError::UnsupportedProposal);
+                    }
+                    #[cfg(feature = "exceptions")]
+                    {
+                        let depth = self.read_u32()?;
+                        // Validate that the label targets a catch handler scope
+                        if (depth as usize) >= self.ctrl_stack.len() {
+                            return Err(WasmError::TypeMismatch);
+                        }
+                        let target_idx = self.ctrl_stack.len() - 1 - depth as usize;
+                        let target = &self.ctrl_stack[target_idx];
+                        // Must target a catch (0x07) or catch_all (0x19) scope
+                        if target.opcode != 0x07 && target.opcode != 0x19 {
+                            return Err(WasmError::TypeMismatch);
+                        }
+                        self.set_unreachable();
+                    }
+                }
+                // ── throw ──
+                0x08 => {
+                    #[cfg(not(feature = "exceptions"))]
+                    {
+                        return Err(WasmError::UnsupportedProposal);
+                    }
+                    #[cfg(feature = "exceptions")]
+                    {
+                        let tag_idx = self.read_u32()?;
+                        // Validate tag index and pop parameters
+                        let tag_import_count = self
+                            .module
+                            .imports
+                            .iter()
+                            .filter(|imp| matches!(imp.kind, ImportKind::Tag(_)))
+                            .count();
+                        let total_tags = tag_import_count + self.module.tag_types.len();
+                        if (tag_idx as usize) >= total_tags {
+                            return Err(WasmError::OutOfBounds);
+                        }
+                        // Get the tag's type index and pop its params
                         let type_idx = if (tag_idx as usize) < tag_import_count {
+                            // Imported tag
                             let mut ti = 0u32;
                             let mut found = None;
                             for imp in &self.module.imports {
@@ -638,75 +725,25 @@ impl<'a> Validator<'a> {
                         if let Some(tidx) = type_idx {
                             if (tidx as usize) < self.module.func_types.len() {
                                 let ft = &self.module.func_types[tidx as usize];
-                                for i in 0..ft.param_count as usize {
-                                    self.push_val(ft.params[i]);
+                                for i in (0..ft.param_count as usize).rev() {
+                                    self.pop_expect(ft.params[i])?;
                                 }
                             }
                         }
+                        self.set_unreachable();
                     }
-                }
-                // ── rethrow (legacy) ──
-                0x09 => {
-                    let depth = self.read_u32()?;
-                    // Validate that the label targets a catch handler scope
-                    if (depth as usize) >= self.ctrl_stack.len() {
-                        return Err(WasmError::TypeMismatch);
-                    }
-                    let target_idx = self.ctrl_stack.len() - 1 - depth as usize;
-                    let target = &self.ctrl_stack[target_idx];
-                    // Must target a catch (0x07) or catch_all (0x19) scope
-                    if target.opcode != 0x07 && target.opcode != 0x19 {
-                        return Err(WasmError::TypeMismatch);
-                    }
-                    self.set_unreachable();
-                }
-                // ── throw ──
-                0x08 => {
-                    let tag_idx = self.read_u32()?;
-                    // Validate tag index and pop parameters
-                    let tag_import_count = self
-                        .module
-                        .imports
-                        .iter()
-                        .filter(|imp| matches!(imp.kind, ImportKind::Tag(_)))
-                        .count();
-                    let total_tags = tag_import_count + self.module.tag_types.len();
-                    if (tag_idx as usize) >= total_tags {
-                        return Err(WasmError::OutOfBounds);
-                    }
-                    // Get the tag's type index and pop its params
-                    let type_idx = if (tag_idx as usize) < tag_import_count {
-                        // Imported tag
-                        let mut ti = 0u32;
-                        let mut found = None;
-                        for imp in &self.module.imports {
-                            if let ImportKind::Tag(tidx) = imp.kind {
-                                if ti == tag_idx {
-                                    found = Some(tidx);
-                                    break;
-                                }
-                                ti += 1;
-                            }
-                        }
-                        found
-                    } else {
-                        let local_idx = tag_idx as usize - tag_import_count;
-                        self.module.tag_types.get(local_idx).copied()
-                    };
-                    if let Some(tidx) = type_idx {
-                        if (tidx as usize) < self.module.func_types.len() {
-                            let ft = &self.module.func_types[tidx as usize];
-                            for i in (0..ft.param_count as usize).rev() {
-                                self.pop_expect(ft.params[i])?;
-                            }
-                        }
-                    }
-                    self.set_unreachable();
                 }
                 // ── throw_ref ──
                 0x0A => {
-                    let _ = self.pop_opd()?; // exnref
-                    self.set_unreachable();
+                    #[cfg(not(feature = "exceptions"))]
+                    {
+                        return Err(WasmError::UnsupportedProposal);
+                    }
+                    #[cfg(feature = "exceptions")]
+                    {
+                        let _ = self.pop_opd()?; // exnref
+                        self.set_unreachable();
+                    }
                 }
                 // ── br ──
                 0x0C => {
@@ -1036,132 +1073,153 @@ impl<'a> Validator<'a> {
                 }
                 // ── delegate (legacy exception handling) ──
                 0x18 => {
-                    // delegate is only valid inside a try block (0x06) or catch block
-                    if let Some(frame) = self.ctrl_stack.last() {
-                        if !matches!(frame.opcode, 0x06 | 0x07 | 0x19) {
+                    #[cfg(not(feature = "exceptions"))]
+                    {
+                        return Err(WasmError::UnsupportedProposal);
+                    }
+                    #[cfg(feature = "exceptions")]
+                    {
+                        // delegate is only valid inside a try block (0x06) or catch block
+                        if let Some(frame) = self.ctrl_stack.last() {
+                            if !matches!(frame.opcode, 0x06 | 0x07 | 0x19) {
+                                return Err(WasmError::InvalidSection);
+                            }
+                        } else {
                             return Err(WasmError::InvalidSection);
                         }
-                    } else {
-                        return Err(WasmError::InvalidSection);
-                    }
-                    let depth = self.read_u32()?;
-                    let frame = self.pop_ctrl()?;
-                    // Validate the delegate label: it must refer to a valid block depth
-                    // (counting from the position AFTER popping the try frame)
-                    if (depth as usize) >= self.ctrl_stack.len() {
-                        return Err(WasmError::TypeMismatch);
-                    }
-                    for &t in &frame.end_types {
-                        self.push_val(t);
+                        let depth = self.read_u32()?;
+                        let frame = self.pop_ctrl()?;
+                        // Validate the delegate label: it must refer to a valid block depth
+                        // (counting from the position AFTER popping the try frame)
+                        if (depth as usize) >= self.ctrl_stack.len() {
+                            return Err(WasmError::TypeMismatch);
+                        }
+                        for &t in &frame.end_types {
+                            self.push_val(t);
+                        }
                     }
                 }
                 // ── catch_all (legacy exception handling) ──
                 0x19 => {
-                    // catch_all is only valid inside a try block (0x06) or after catch/catch_all
-                    if let Some(frame) = self.ctrl_stack.last() {
-                        if !matches!(frame.opcode, 0x06 | 0x07 | 0x19) {
+                    #[cfg(not(feature = "exceptions"))]
+                    {
+                        return Err(WasmError::UnsupportedProposal);
+                    }
+                    #[cfg(feature = "exceptions")]
+                    {
+                        // catch_all is only valid inside a try block (0x06) or after catch/catch_all
+                        if let Some(frame) = self.ctrl_stack.last() {
+                            if !matches!(frame.opcode, 0x06 | 0x07 | 0x19) {
+                                return Err(WasmError::InvalidSection);
+                            }
+                        } else {
                             return Err(WasmError::InvalidSection);
                         }
-                    } else {
-                        return Err(WasmError::InvalidSection);
+                        let frame = self.pop_ctrl()?;
+                        self.push_ctrl(0x19, frame.start_types, frame.end_types);
                     }
-                    let frame = self.pop_ctrl()?;
-                    self.push_ctrl(0x19, frame.start_types, frame.end_types);
                 }
                 // ── try_table (exception handling) ──
                 0x1F => {
-                    let (params, results) = self.read_block_type()?;
-                    // Read and validate catch clauses
-                    // Labels are resolved relative to the current scope (before try_table is pushed)
-                    let catch_count = self.read_u32()? as usize;
-                    let tag_import_count = self
-                        .module
-                        .imports
-                        .iter()
-                        .filter(|imp| matches!(imp.kind, ImportKind::Tag(_)))
-                        .count();
-                    for _ in 0..catch_count {
-                        let kind = self.read_u8()?;
-                        match kind {
-                            0 | 1 => {
-                                // catch, catch_ref
-                                let tag_idx = self.read_u32()?;
-                                let label = self.read_u32()?;
-                                // Get the tag's param types
-                                let type_idx = if (tag_idx as usize) < tag_import_count {
-                                    let mut ti = 0u32;
-                                    let mut found = None;
-                                    for imp in &self.module.imports {
-                                        if let ImportKind::Tag(tidx) = imp.kind {
-                                            if ti == tag_idx {
-                                                found = Some(tidx);
-                                                break;
+                    #[cfg(not(feature = "exceptions"))]
+                    {
+                        return Err(WasmError::UnsupportedProposal);
+                    }
+                    #[cfg(feature = "exceptions")]
+                    {
+                        let (params, results) = self.read_block_type()?;
+                        // Read and validate catch clauses
+                        // Labels are resolved relative to the current scope (before try_table is pushed)
+                        let catch_count = self.read_u32()? as usize;
+                        let tag_import_count = self
+                            .module
+                            .imports
+                            .iter()
+                            .filter(|imp| matches!(imp.kind, ImportKind::Tag(_)))
+                            .count();
+                        for _ in 0..catch_count {
+                            let kind = self.read_u8()?;
+                            match kind {
+                                0 | 1 => {
+                                    // catch, catch_ref
+                                    let tag_idx = self.read_u32()?;
+                                    let label = self.read_u32()?;
+                                    // Get the tag's param types
+                                    let type_idx = if (tag_idx as usize) < tag_import_count {
+                                        let mut ti = 0u32;
+                                        let mut found = None;
+                                        for imp in &self.module.imports {
+                                            if let ImportKind::Tag(tidx) = imp.kind {
+                                                if ti == tag_idx {
+                                                    found = Some(tidx);
+                                                    break;
+                                                }
+                                                ti += 1;
                                             }
-                                            ti += 1;
+                                        }
+                                        found
+                                    } else {
+                                        let local_idx = tag_idx as usize - tag_import_count;
+                                        self.module.tag_types.get(local_idx).copied()
+                                    };
+                                    // Build expected label types: tag params [+ exnref for catch_ref]
+                                    let mut expected_types = Vec::new();
+                                    if let Some(tidx) = type_idx {
+                                        if (tidx as usize) < self.module.func_types.len() {
+                                            let ft = &self.module.func_types[tidx as usize];
+                                            for i in 0..ft.param_count as usize {
+                                                expected_types.push(ft.params[i]);
+                                            }
                                         }
                                     }
-                                    found
-                                } else {
-                                    let local_idx = tag_idx as usize - tag_import_count;
-                                    self.module.tag_types.get(local_idx).copied()
-                                };
-                                // Build expected label types: tag params [+ exnref for catch_ref]
-                                let mut expected_types = Vec::new();
-                                if let Some(tidx) = type_idx {
-                                    if (tidx as usize) < self.module.func_types.len() {
-                                        let ft = &self.module.func_types[tidx as usize];
-                                        for i in 0..ft.param_count as usize {
-                                            expected_types.push(ft.params[i]);
+                                    if kind == 1 {
+                                        expected_types.push(ValType::ExnRef);
+                                    }
+                                    // Validate label types match expected
+                                    let label_types = self.label_types(label as usize)?;
+                                    if label_types.len() != expected_types.len() {
+                                        return Err(WasmError::TypeMismatch);
+                                    }
+                                    // Validate: catch pushes expected_types, label expects label_types.
+                                    // The pushed types must be subtypes of the label types.
+                                    let label_types = self.label_types(label as usize)?;
+                                    if label_types.len() != expected_types.len() {
+                                        return Err(WasmError::TypeMismatch);
+                                    }
+                                    for (i, &et) in expected_types.iter().enumerate() {
+                                        if !is_subtype(et, label_types[i]) {
+                                            return Err(WasmError::TypeMismatch);
                                         }
                                     }
                                 }
-                                if kind == 1 {
-                                    expected_types.push(ValType::ExnRef);
-                                }
-                                // Validate label types match expected
-                                let label_types = self.label_types(label as usize)?;
-                                if label_types.len() != expected_types.len() {
-                                    return Err(WasmError::TypeMismatch);
-                                }
-                                // Validate: catch pushes expected_types, label expects label_types.
-                                // The pushed types must be subtypes of the label types.
-                                let label_types = self.label_types(label as usize)?;
-                                if label_types.len() != expected_types.len() {
-                                    return Err(WasmError::TypeMismatch);
-                                }
-                                for (i, &et) in expected_types.iter().enumerate() {
-                                    if !is_subtype(et, label_types[i]) {
+                                2 | 3 => {
+                                    // catch_all, catch_all_ref
+                                    let label = self.read_u32()?;
+                                    // catch_all: label expects nothing
+                                    // catch_all_ref: label expects [exnref]
+                                    let expected_types: Vec<ValType> = if kind == 3 {
+                                        vec![ValType::ExnRef]
+                                    } else {
+                                        vec![]
+                                    };
+                                    let label_types = self.label_types(label as usize)?;
+                                    if label_types.len() != expected_types.len() {
                                         return Err(WasmError::TypeMismatch);
                                     }
-                                }
-                            }
-                            2 | 3 => {
-                                // catch_all, catch_all_ref
-                                let label = self.read_u32()?;
-                                // catch_all: label expects nothing
-                                // catch_all_ref: label expects [exnref]
-                                let expected_types: Vec<ValType> = if kind == 3 {
-                                    vec![ValType::ExnRef]
-                                } else {
-                                    vec![]
-                                };
-                                let label_types = self.label_types(label as usize)?;
-                                if label_types.len() != expected_types.len() {
-                                    return Err(WasmError::TypeMismatch);
-                                }
-                                for (i, &et) in expected_types.iter().enumerate() {
-                                    if !is_subtype(et, label_types[i]) {
-                                        return Err(WasmError::TypeMismatch);
+                                    for (i, &et) in expected_types.iter().enumerate() {
+                                        if !is_subtype(et, label_types[i]) {
+                                            return Err(WasmError::TypeMismatch);
+                                        }
                                     }
                                 }
+                                _ => {}
                             }
-                            _ => {}
                         }
+                        for i in (0..params.len()).rev() {
+                            self.pop_expect(params[i])?;
+                        }
+                        self.push_ctrl(0x1F, params, results);
                     }
-                    for i in (0..params.len()).rev() {
-                        self.pop_expect(params[i])?;
-                    }
-                    self.push_ctrl(0x1F, params, results);
                 }
                 // ── select (typed) ──
                 0x1C => {
@@ -2026,766 +2084,789 @@ impl<'a> Validator<'a> {
 
                 // ── 0xFD prefix: SIMD ──
                 0xFD => {
-                    let sub = self.read_u32()?;
-                    self.validate_simd(sub)?;
+                    #[cfg(not(feature = "simd"))]
+                    {
+                        return Err(WasmError::UnsupportedProposal);
+                    }
+                    #[cfg(feature = "simd")]
+                    {
+                        let sub = self.read_u32()?;
+                        self.validate_simd(sub)?;
+                    }
                 }
 
                 // ── 0xFE prefix: threads/atomics ──
                 0xFE => {
-                    let sub = self.read_u32()?;
-                    match sub {
-                        // memory.atomic.notify: [i32, i32] -> [i32]
-                        0x00 => {
-                            self.read_memarg(2)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                    #[cfg(not(feature = "threads"))]
+                    {
+                        return Err(WasmError::UnsupportedProposal);
+                    }
+                    #[cfg(feature = "threads")]
+                    {
+                        let sub = self.read_u32()?;
+                        match sub {
+                            // memory.atomic.notify: [i32, i32] -> [i32]
+                            0x00 => {
+                                self.read_memarg(2)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I32)?;
+                                self.pop_expect(ValType::I32)?;
+                                self.push_val(ValType::I32);
                             }
-                            self.pop_expect(ValType::I32)?;
-                            self.pop_expect(ValType::I32)?;
-                            self.push_val(ValType::I32);
-                        }
-                        // memory.atomic.wait32: [i32, i32, i64] -> [i32]
-                        0x01 => {
-                            self.read_memarg(2)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // memory.atomic.wait32: [i32, i32, i64] -> [i32]
+                            0x01 => {
+                                self.read_memarg(2)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I64)?;
+                                self.pop_expect(ValType::I32)?;
+                                self.pop_expect(ValType::I32)?;
+                                self.push_val(ValType::I32);
                             }
-                            self.pop_expect(ValType::I64)?;
-                            self.pop_expect(ValType::I32)?;
-                            self.pop_expect(ValType::I32)?;
-                            self.push_val(ValType::I32);
-                        }
-                        // memory.atomic.wait64: [i32, i64, i64] -> [i32]
-                        0x02 => {
-                            self.read_memarg(3)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // memory.atomic.wait64: [i32, i64, i64] -> [i32]
+                            0x02 => {
+                                self.read_memarg(3)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I64)?;
+                                self.pop_expect(ValType::I64)?;
+                                self.pop_expect(ValType::I32)?;
+                                self.push_val(ValType::I32);
                             }
-                            self.pop_expect(ValType::I64)?;
-                            self.pop_expect(ValType::I64)?;
-                            self.pop_expect(ValType::I32)?;
-                            self.push_val(ValType::I32);
-                        }
-                        // atomic.fence: [] -> []
-                        0x03 => {
-                            let _ = self.read_u8()?; // 0x00 byte
-                        }
-                        // i32.atomic.load (0x10): [i32] -> [i32]
-                        0x10 => {
-                            self.read_memarg(2)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // atomic.fence: [] -> []
+                            0x03 => {
+                                let _ = self.read_u8()?; // 0x00 byte
                             }
-                            self.pop_expect(ValType::I32)?;
-                            self.push_val(ValType::I32);
-                        }
-                        // i64.atomic.load (0x11): [i32] -> [i64]
-                        0x11 => {
-                            self.read_memarg(3)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // i32.atomic.load (0x10): [i32] -> [i32]
+                            0x10 => {
+                                self.read_memarg(2)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I32)?;
+                                self.push_val(ValType::I32);
                             }
-                            self.pop_expect(ValType::I32)?;
-                            self.push_val(ValType::I64);
-                        }
-                        // i32.atomic.load8_u (0x12): [i32] -> [i32]
-                        0x12 => {
-                            self.read_memarg(0)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // i64.atomic.load (0x11): [i32] -> [i64]
+                            0x11 => {
+                                self.read_memarg(3)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I32)?;
+                                self.push_val(ValType::I64);
                             }
-                            self.pop_expect(ValType::I32)?;
-                            self.push_val(ValType::I32);
-                        }
-                        // i32.atomic.load16_u (0x13): [i32] -> [i32]
-                        0x13 => {
-                            self.read_memarg(1)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // i32.atomic.load8_u (0x12): [i32] -> [i32]
+                            0x12 => {
+                                self.read_memarg(0)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I32)?;
+                                self.push_val(ValType::I32);
                             }
-                            self.pop_expect(ValType::I32)?;
-                            self.push_val(ValType::I32);
-                        }
-                        // i64.atomic.load8_u (0x14): [i32] -> [i64]
-                        0x14 => {
-                            self.read_memarg(0)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // i32.atomic.load16_u (0x13): [i32] -> [i32]
+                            0x13 => {
+                                self.read_memarg(1)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I32)?;
+                                self.push_val(ValType::I32);
                             }
-                            self.pop_expect(ValType::I32)?;
-                            self.push_val(ValType::I64);
-                        }
-                        // i64.atomic.load16_u (0x15): [i32] -> [i64]
-                        0x15 => {
-                            self.read_memarg(1)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // i64.atomic.load8_u (0x14): [i32] -> [i64]
+                            0x14 => {
+                                self.read_memarg(0)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I32)?;
+                                self.push_val(ValType::I64);
                             }
-                            self.pop_expect(ValType::I32)?;
-                            self.push_val(ValType::I64);
-                        }
-                        // i64.atomic.load32_u (0x16): [i32] -> [i64]
-                        0x16 => {
-                            self.read_memarg(2)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // i64.atomic.load16_u (0x15): [i32] -> [i64]
+                            0x15 => {
+                                self.read_memarg(1)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I32)?;
+                                self.push_val(ValType::I64);
                             }
-                            self.pop_expect(ValType::I32)?;
-                            self.push_val(ValType::I64);
-                        }
-                        // i32.atomic.store (0x17): [i32, i32] -> []
-                        0x17 => {
-                            self.read_memarg(2)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // i64.atomic.load32_u (0x16): [i32] -> [i64]
+                            0x16 => {
+                                self.read_memarg(2)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I32)?;
+                                self.push_val(ValType::I64);
                             }
-                            self.pop_expect(ValType::I32)?;
-                            self.pop_expect(ValType::I32)?;
-                        }
-                        // i64.atomic.store (0x18): [i32, i64] -> []
-                        0x18 => {
-                            self.read_memarg(3)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // i32.atomic.store (0x17): [i32, i32] -> []
+                            0x17 => {
+                                self.read_memarg(2)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I32)?;
+                                self.pop_expect(ValType::I32)?;
                             }
-                            self.pop_expect(ValType::I64)?;
-                            self.pop_expect(ValType::I32)?;
-                        }
-                        // i32.atomic.store8 (0x19): [i32, i32] -> []
-                        0x19 => {
-                            self.read_memarg(0)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // i64.atomic.store (0x18): [i32, i64] -> []
+                            0x18 => {
+                                self.read_memarg(3)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I64)?;
+                                self.pop_expect(ValType::I32)?;
                             }
-                            self.pop_expect(ValType::I32)?;
-                            self.pop_expect(ValType::I32)?;
-                        }
-                        // i32.atomic.store16 (0x1a): [i32, i32] -> []
-                        0x1a => {
-                            self.read_memarg(1)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // i32.atomic.store8 (0x19): [i32, i32] -> []
+                            0x19 => {
+                                self.read_memarg(0)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I32)?;
+                                self.pop_expect(ValType::I32)?;
                             }
-                            self.pop_expect(ValType::I32)?;
-                            self.pop_expect(ValType::I32)?;
-                        }
-                        // i64.atomic.store8 (0x1b): [i32, i64] -> []
-                        0x1b => {
-                            self.read_memarg(0)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // i32.atomic.store16 (0x1a): [i32, i32] -> []
+                            0x1a => {
+                                self.read_memarg(1)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I32)?;
+                                self.pop_expect(ValType::I32)?;
                             }
-                            self.pop_expect(ValType::I64)?;
-                            self.pop_expect(ValType::I32)?;
-                        }
-                        // i64.atomic.store16 (0x1c): [i32, i64] -> []
-                        0x1c => {
-                            self.read_memarg(1)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // i64.atomic.store8 (0x1b): [i32, i64] -> []
+                            0x1b => {
+                                self.read_memarg(0)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I64)?;
+                                self.pop_expect(ValType::I32)?;
                             }
-                            self.pop_expect(ValType::I64)?;
-                            self.pop_expect(ValType::I32)?;
-                        }
-                        // i64.atomic.store32 (0x1d): [i32, i64] -> []
-                        0x1d => {
-                            self.read_memarg(2)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // i64.atomic.store16 (0x1c): [i32, i64] -> []
+                            0x1c => {
+                                self.read_memarg(1)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I64)?;
+                                self.pop_expect(ValType::I32)?;
                             }
-                            self.pop_expect(ValType::I64)?;
-                            self.pop_expect(ValType::I32)?;
-                        }
-                        // i32.atomic.rmw.* (0x1e, 0x25, 0x2c, 0x33, 0x3a, 0x41): [i32, i32] -> [i32]
-                        0x1e | 0x25 | 0x2c | 0x33 | 0x3a | 0x41 => {
-                            self.read_memarg(2)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // i64.atomic.store32 (0x1d): [i32, i64] -> []
+                            0x1d => {
+                                self.read_memarg(2)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I64)?;
+                                self.pop_expect(ValType::I32)?;
                             }
-                            self.pop_expect(ValType::I32)?;
-                            self.pop_expect(ValType::I32)?;
-                            self.push_val(ValType::I32);
-                        }
-                        // i64.atomic.rmw.* (0x1f, 0x26, 0x2d, 0x34, 0x3b, 0x42): [i32, i64] -> [i64]
-                        0x1f | 0x26 | 0x2d | 0x34 | 0x3b | 0x42 => {
-                            self.read_memarg(3)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // i32.atomic.rmw.* (0x1e, 0x25, 0x2c, 0x33, 0x3a, 0x41): [i32, i32] -> [i32]
+                            0x1e | 0x25 | 0x2c | 0x33 | 0x3a | 0x41 => {
+                                self.read_memarg(2)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I32)?;
+                                self.pop_expect(ValType::I32)?;
+                                self.push_val(ValType::I32);
                             }
-                            self.pop_expect(ValType::I64)?;
-                            self.pop_expect(ValType::I32)?;
-                            self.push_val(ValType::I64);
-                        }
-                        // i32.atomic.rmw8.*_u (0x20, 0x27, 0x2e, 0x35, 0x3c, 0x43): [i32, i32] -> [i32]
-                        0x20 | 0x27 | 0x2e | 0x35 | 0x3c | 0x43 => {
-                            self.read_memarg(0)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // i64.atomic.rmw.* (0x1f, 0x26, 0x2d, 0x34, 0x3b, 0x42): [i32, i64] -> [i64]
+                            0x1f | 0x26 | 0x2d | 0x34 | 0x3b | 0x42 => {
+                                self.read_memarg(3)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I64)?;
+                                self.pop_expect(ValType::I32)?;
+                                self.push_val(ValType::I64);
                             }
-                            self.pop_expect(ValType::I32)?;
-                            self.pop_expect(ValType::I32)?;
-                            self.push_val(ValType::I32);
-                        }
-                        // i32.atomic.rmw16.*_u (0x21, 0x28, 0x2f, 0x36, 0x3d, 0x44): [i32, i32] -> [i32]
-                        0x21 | 0x28 | 0x2f | 0x36 | 0x3d | 0x44 => {
-                            self.read_memarg(1)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // i32.atomic.rmw8.*_u (0x20, 0x27, 0x2e, 0x35, 0x3c, 0x43): [i32, i32] -> [i32]
+                            0x20 | 0x27 | 0x2e | 0x35 | 0x3c | 0x43 => {
+                                self.read_memarg(0)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I32)?;
+                                self.pop_expect(ValType::I32)?;
+                                self.push_val(ValType::I32);
                             }
-                            self.pop_expect(ValType::I32)?;
-                            self.pop_expect(ValType::I32)?;
-                            self.push_val(ValType::I32);
-                        }
-                        // i64.atomic.rmw8.*_u (0x22, 0x29, 0x30, 0x37, 0x3e, 0x45): [i32, i64] -> [i64]
-                        0x22 | 0x29 | 0x30 | 0x37 | 0x3e | 0x45 => {
-                            self.read_memarg(0)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // i32.atomic.rmw16.*_u (0x21, 0x28, 0x2f, 0x36, 0x3d, 0x44): [i32, i32] -> [i32]
+                            0x21 | 0x28 | 0x2f | 0x36 | 0x3d | 0x44 => {
+                                self.read_memarg(1)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I32)?;
+                                self.pop_expect(ValType::I32)?;
+                                self.push_val(ValType::I32);
                             }
-                            self.pop_expect(ValType::I64)?;
-                            self.pop_expect(ValType::I32)?;
-                            self.push_val(ValType::I64);
-                        }
-                        // i64.atomic.rmw16.*_u (0x23, 0x2a, 0x31, 0x38, 0x3f, 0x46): [i32, i64] -> [i64]
-                        0x23 | 0x2a | 0x31 | 0x38 | 0x3f | 0x46 => {
-                            self.read_memarg(1)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // i64.atomic.rmw8.*_u (0x22, 0x29, 0x30, 0x37, 0x3e, 0x45): [i32, i64] -> [i64]
+                            0x22 | 0x29 | 0x30 | 0x37 | 0x3e | 0x45 => {
+                                self.read_memarg(0)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I64)?;
+                                self.pop_expect(ValType::I32)?;
+                                self.push_val(ValType::I64);
                             }
-                            self.pop_expect(ValType::I64)?;
-                            self.pop_expect(ValType::I32)?;
-                            self.push_val(ValType::I64);
-                        }
-                        // i64.atomic.rmw32.*_u (0x24, 0x2b, 0x32, 0x39, 0x40, 0x47): [i32, i64] -> [i64]
-                        0x24 | 0x2b | 0x32 | 0x39 | 0x40 | 0x47 => {
-                            self.read_memarg(2)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // i64.atomic.rmw16.*_u (0x23, 0x2a, 0x31, 0x38, 0x3f, 0x46): [i32, i64] -> [i64]
+                            0x23 | 0x2a | 0x31 | 0x38 | 0x3f | 0x46 => {
+                                self.read_memarg(1)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I64)?;
+                                self.pop_expect(ValType::I32)?;
+                                self.push_val(ValType::I64);
                             }
-                            self.pop_expect(ValType::I64)?;
-                            self.pop_expect(ValType::I32)?;
-                            self.push_val(ValType::I64);
-                        }
-                        // i32.atomic.rmw.cmpxchg (0x48): [i32, i32, i32] -> [i32]
-                        0x48 => {
-                            self.read_memarg(2)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // i64.atomic.rmw32.*_u (0x24, 0x2b, 0x32, 0x39, 0x40, 0x47): [i32, i64] -> [i64]
+                            0x24 | 0x2b | 0x32 | 0x39 | 0x40 | 0x47 => {
+                                self.read_memarg(2)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I64)?;
+                                self.pop_expect(ValType::I32)?;
+                                self.push_val(ValType::I64);
                             }
-                            self.pop_expect(ValType::I32)?;
-                            self.pop_expect(ValType::I32)?;
-                            self.pop_expect(ValType::I32)?;
-                            self.push_val(ValType::I32);
-                        }
-                        // i64.atomic.rmw.cmpxchg (0x49): [i32, i64, i64] -> [i64]
-                        0x49 => {
-                            self.read_memarg(3)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // i32.atomic.rmw.cmpxchg (0x48): [i32, i32, i32] -> [i32]
+                            0x48 => {
+                                self.read_memarg(2)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I32)?;
+                                self.pop_expect(ValType::I32)?;
+                                self.pop_expect(ValType::I32)?;
+                                self.push_val(ValType::I32);
                             }
-                            self.pop_expect(ValType::I64)?;
-                            self.pop_expect(ValType::I64)?;
-                            self.pop_expect(ValType::I32)?;
-                            self.push_val(ValType::I64);
-                        }
-                        // i32.atomic.rmw8.cmpxchg_u (0x4a): [i32, i32, i32] -> [i32]
-                        0x4a => {
-                            self.read_memarg(0)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // i64.atomic.rmw.cmpxchg (0x49): [i32, i64, i64] -> [i64]
+                            0x49 => {
+                                self.read_memarg(3)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I64)?;
+                                self.pop_expect(ValType::I64)?;
+                                self.pop_expect(ValType::I32)?;
+                                self.push_val(ValType::I64);
                             }
-                            self.pop_expect(ValType::I32)?;
-                            self.pop_expect(ValType::I32)?;
-                            self.pop_expect(ValType::I32)?;
-                            self.push_val(ValType::I32);
-                        }
-                        // i32.atomic.rmw16.cmpxchg_u (0x4b): [i32, i32, i32] -> [i32]
-                        0x4b => {
-                            self.read_memarg(1)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // i32.atomic.rmw8.cmpxchg_u (0x4a): [i32, i32, i32] -> [i32]
+                            0x4a => {
+                                self.read_memarg(0)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I32)?;
+                                self.pop_expect(ValType::I32)?;
+                                self.pop_expect(ValType::I32)?;
+                                self.push_val(ValType::I32);
                             }
-                            self.pop_expect(ValType::I32)?;
-                            self.pop_expect(ValType::I32)?;
-                            self.pop_expect(ValType::I32)?;
-                            self.push_val(ValType::I32);
-                        }
-                        // i64.atomic.rmw8.cmpxchg_u (0x4c): [i32, i64, i64] -> [i64]
-                        0x4c => {
-                            self.read_memarg(0)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // i32.atomic.rmw16.cmpxchg_u (0x4b): [i32, i32, i32] -> [i32]
+                            0x4b => {
+                                self.read_memarg(1)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I32)?;
+                                self.pop_expect(ValType::I32)?;
+                                self.pop_expect(ValType::I32)?;
+                                self.push_val(ValType::I32);
                             }
-                            self.pop_expect(ValType::I64)?;
-                            self.pop_expect(ValType::I64)?;
-                            self.pop_expect(ValType::I32)?;
-                            self.push_val(ValType::I64);
-                        }
-                        // i64.atomic.rmw16.cmpxchg_u (0x4d): [i32, i64, i64] -> [i64]
-                        0x4d => {
-                            self.read_memarg(1)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // i64.atomic.rmw8.cmpxchg_u (0x4c): [i32, i64, i64] -> [i64]
+                            0x4c => {
+                                self.read_memarg(0)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I64)?;
+                                self.pop_expect(ValType::I64)?;
+                                self.pop_expect(ValType::I32)?;
+                                self.push_val(ValType::I64);
                             }
-                            self.pop_expect(ValType::I64)?;
-                            self.pop_expect(ValType::I64)?;
-                            self.pop_expect(ValType::I32)?;
-                            self.push_val(ValType::I64);
-                        }
-                        // i64.atomic.rmw32.cmpxchg_u (0x4e): [i32, i64, i64] -> [i64]
-                        0x4e => {
-                            self.read_memarg(2)?;
-                            if !self.module.has_memory {
-                                return Err(WasmError::MemoryOutOfBounds);
+                            // i64.atomic.rmw16.cmpxchg_u (0x4d): [i32, i64, i64] -> [i64]
+                            0x4d => {
+                                self.read_memarg(1)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I64)?;
+                                self.pop_expect(ValType::I64)?;
+                                self.pop_expect(ValType::I32)?;
+                                self.push_val(ValType::I64);
                             }
-                            self.pop_expect(ValType::I64)?;
-                            self.pop_expect(ValType::I64)?;
-                            self.pop_expect(ValType::I32)?;
-                            self.push_val(ValType::I64);
+                            // i64.atomic.rmw32.cmpxchg_u (0x4e): [i32, i64, i64] -> [i64]
+                            0x4e => {
+                                self.read_memarg(2)?;
+                                if !self.module.has_memory {
+                                    return Err(WasmError::MemoryOutOfBounds);
+                                }
+                                self.pop_expect(ValType::I64)?;
+                                self.pop_expect(ValType::I64)?;
+                                self.pop_expect(ValType::I32)?;
+                                self.push_val(ValType::I64);
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
 
                 // ── 0xFB prefix: GC proposal ──
                 0xFB => {
-                    let sub = self.read_u32()?;
-                    match sub {
-                        0 => {
-                            // struct.new: typeidx — pop N fields, push structref
-                            let type_idx = self.read_u32()?;
-                            // Pop field values in reverse order
-                            if let Some(GcTypeDef::Struct { field_types, .. }) =
-                                self.module.gc_types.get(type_idx as usize)
-                            {
-                                for _ in 0..field_types.len() {
+                    #[cfg(not(feature = "gc"))]
+                    {
+                        return Err(WasmError::UnsupportedProposal);
+                    }
+                    #[cfg(feature = "gc")]
+                    {
+                        let sub = self.read_u32()?;
+                        match sub {
+                            0 => {
+                                // struct.new: typeidx — pop N fields, push structref
+                                let type_idx = self.read_u32()?;
+                                // Pop field values in reverse order
+                                if let Some(GcTypeDef::Struct { field_types, .. }) =
+                                    self.module.gc_types.get(type_idx as usize)
+                                {
+                                    for _ in 0..field_types.len() {
+                                        let _ = self.pop_opd()?;
+                                    }
+                                }
+                                self.push_opd(StackType::Unknown);
+                            }
+                            1 => {
+                                // struct.new_default: typeidx — push structref
+                                let _type_idx = self.read_u32()?;
+                                self.push_opd(StackType::Unknown);
+                            }
+                            2..=4 => {
+                                // struct.get/get_s/get_u: typeidx fieldidx — pop ref, push val
+                                let type_idx = self.read_u32()?;
+                                let field_idx = self.read_u32()? as usize;
+                                let _ = self.pop_opd()?;
+                                // Determine the field type from the GC type definition
+                                let field_vt = if let Some(GcTypeDef::Struct {
+                                    ref field_types,
+                                    ..
+                                }) = self.module.gc_types.get(type_idx as usize)
+                                {
+                                    if let Some(st) = field_types.get(field_idx) {
+                                        // struct.get_s/get_u (3/4) are for packed types only
+                                        // struct.get (2) returns the unpacked type
+                                        st.unpack()
+                                    } else {
+                                        return Err(WasmError::TypeMismatch);
+                                    }
+                                } else {
+                                    // Unknown type — push Unknown
+                                    self.push_opd(StackType::Unknown);
+                                    continue;
+                                };
+                                self.push_val(field_vt);
+                            }
+                            5 => {
+                                // struct.set: typeidx fieldidx — pop ref, pop val
+                                let type_idx = self.read_u32()?;
+                                let field_idx = self.read_u32()? as usize;
+                                // Check field is mutable
+                                if let Some(GcTypeDef::Struct { field_muts, .. }) =
+                                    self.module.gc_types.get(type_idx as usize)
+                                {
+                                    if let Some(&is_mut) = field_muts.get(field_idx) {
+                                        if !is_mut {
+                                            return Err(WasmError::TypeMismatch);
+                                        }
+                                    }
+                                }
+                                let _ = self.pop_opd()?;
+                                let _ = self.pop_opd()?;
+                            }
+                            6 => {
+                                // array.new: typeidx — pop init, pop len, push arrayref
+                                let _ = self.read_u32()?;
+                                let _ = self.pop_opd()?; // len
+                                let _ = self.pop_opd()?; // init
+                                self.push_opd(StackType::Unknown);
+                            }
+                            7 => {
+                                // array.new_default: typeidx — pop len, push arrayref
+                                let _ = self.read_u32()?;
+                                let _ = self.pop_opd()?; // len
+                                self.push_opd(StackType::Unknown);
+                            }
+                            8 => {
+                                // array.new_fixed: typeidx + count
+                                let _ = self.read_u32()?;
+                                let count = self.read_u32()?;
+                                for _ in 0..count {
                                     let _ = self.pop_opd()?;
                                 }
-                            }
-                            self.push_opd(StackType::Unknown);
-                        }
-                        1 => {
-                            // struct.new_default: typeidx — push structref
-                            let _type_idx = self.read_u32()?;
-                            self.push_opd(StackType::Unknown);
-                        }
-                        2..=4 => {
-                            // struct.get/get_s/get_u: typeidx fieldidx — pop ref, push val
-                            let type_idx = self.read_u32()?;
-                            let field_idx = self.read_u32()? as usize;
-                            let _ = self.pop_opd()?;
-                            // Determine the field type from the GC type definition
-                            let field_vt = if let Some(GcTypeDef::Struct {
-                                ref field_types, ..
-                            }) = self.module.gc_types.get(type_idx as usize)
-                            {
-                                if let Some(st) = field_types.get(field_idx) {
-                                    // struct.get_s/get_u (3/4) are for packed types only
-                                    // struct.get (2) returns the unpacked type
-                                    st.unpack()
-                                } else {
-                                    return Err(WasmError::TypeMismatch);
-                                }
-                            } else {
-                                // Unknown type — push Unknown
                                 self.push_opd(StackType::Unknown);
-                                continue;
-                            };
-                            self.push_val(field_vt);
-                        }
-                        5 => {
-                            // struct.set: typeidx fieldidx — pop ref, pop val
-                            let type_idx = self.read_u32()?;
-                            let field_idx = self.read_u32()? as usize;
-                            // Check field is mutable
-                            if let Some(GcTypeDef::Struct { field_muts, .. }) =
-                                self.module.gc_types.get(type_idx as usize)
-                            {
-                                if let Some(&is_mut) = field_muts.get(field_idx) {
-                                    if !is_mut {
+                            }
+                            9 | 10 => {
+                                // array.new_data/elem: typeidx + idx — pop offset, pop len, push ref
+                                let _ = self.read_u32()?;
+                                let _ = self.read_u32()?;
+                                let _ = self.pop_opd()?; // len
+                                let _ = self.pop_opd()?; // offset
+                                self.push_opd(StackType::Unknown);
+                            }
+                            11..=13 => {
+                                // array.get/get_s/get_u: typeidx — pop idx, pop ref, push val
+                                let _ = self.read_u32()?;
+                                let _ = self.pop_opd()?; // idx
+                                let _ = self.pop_opd()?; // ref
+                                self.push_opd(StackType::Unknown);
+                            }
+                            14 => {
+                                // array.set: typeidx — pop val, pop idx, pop ref
+                                let type_idx = self.read_u32()?;
+                                // Check array is mutable
+                                if let Some(GcTypeDef::Array { elem_mutable, .. }) =
+                                    self.module.gc_types.get(type_idx as usize)
+                                {
+                                    if !elem_mutable {
                                         return Err(WasmError::TypeMismatch);
                                     }
                                 }
-                            }
-                            let _ = self.pop_opd()?;
-                            let _ = self.pop_opd()?;
-                        }
-                        6 => {
-                            // array.new: typeidx — pop init, pop len, push arrayref
-                            let _ = self.read_u32()?;
-                            let _ = self.pop_opd()?; // len
-                            let _ = self.pop_opd()?; // init
-                            self.push_opd(StackType::Unknown);
-                        }
-                        7 => {
-                            // array.new_default: typeidx — pop len, push arrayref
-                            let _ = self.read_u32()?;
-                            let _ = self.pop_opd()?; // len
-                            self.push_opd(StackType::Unknown);
-                        }
-                        8 => {
-                            // array.new_fixed: typeidx + count
-                            let _ = self.read_u32()?;
-                            let count = self.read_u32()?;
-                            for _ in 0..count {
-                                let _ = self.pop_opd()?;
-                            }
-                            self.push_opd(StackType::Unknown);
-                        }
-                        9 | 10 => {
-                            // array.new_data/elem: typeidx + idx — pop offset, pop len, push ref
-                            let _ = self.read_u32()?;
-                            let _ = self.read_u32()?;
-                            let _ = self.pop_opd()?; // len
-                            let _ = self.pop_opd()?; // offset
-                            self.push_opd(StackType::Unknown);
-                        }
-                        11..=13 => {
-                            // array.get/get_s/get_u: typeidx — pop idx, pop ref, push val
-                            let _ = self.read_u32()?;
-                            let _ = self.pop_opd()?; // idx
-                            let _ = self.pop_opd()?; // ref
-                            self.push_opd(StackType::Unknown);
-                        }
-                        14 => {
-                            // array.set: typeidx — pop val, pop idx, pop ref
-                            let type_idx = self.read_u32()?;
-                            // Check array is mutable
-                            if let Some(GcTypeDef::Array { elem_mutable, .. }) =
-                                self.module.gc_types.get(type_idx as usize)
-                            {
-                                if !elem_mutable {
-                                    return Err(WasmError::TypeMismatch);
-                                }
-                            }
-                            let _ = self.pop_opd()?; // val
-                            let _ = self.pop_opd()?; // idx
-                            let _ = self.pop_opd()?; // ref
-                        }
-                        15 => {
-                            // array.len: pop ref, push i32
-                            let _ = self.pop_opd()?;
-                            self.push_val(ValType::I32);
-                        }
-                        16 => {
-                            // array.fill: typeidx — pop len, pop val, pop idx, pop ref
-                            let type_idx = self.read_u32()?;
-                            // Check array is mutable and validate fill value type
-                            if let Some(GcTypeDef::Array {
-                                elem_mutable,
-                                ref elem_type,
-                            }) = self.module.gc_types.get(type_idx as usize)
-                            {
-                                if !elem_mutable {
-                                    return Err(WasmError::TypeMismatch);
-                                }
-                                let unpacked = elem_type.unpack();
-                                let _ = self.pop_opd()?; // len
-                                                         // Check fill value type matches array element type
-                                let val = self.pop_opd()?;
-                                if let StackType::Known(vt) = val {
-                                    if is_ref_type(unpacked) {
-                                        // For reference element types, fill value must be a ref type
-                                        if !is_ref_type(vt) && vt != ValType::NoneRef {
-                                            return Err(WasmError::TypeMismatch);
-                                        }
-                                    } else {
-                                        // For numeric/vector element types, fill value must match
-                                        if is_ref_type(vt) {
-                                            return Err(WasmError::TypeMismatch);
-                                        }
-                                    }
-                                }
-                                let _ = self.pop_opd()?; // idx
-                                let _ = self.pop_opd()?; // ref
-                            } else {
-                                let _ = self.pop_opd()?; // len
                                 let _ = self.pop_opd()?; // val
                                 let _ = self.pop_opd()?; // idx
                                 let _ = self.pop_opd()?; // ref
                             }
-                        }
-                        17 => {
-                            // array.copy: dst_typeidx + src_typeidx — pop len, pop src_idx, pop src_ref, pop dst_idx, pop dst_ref
-                            let dst_type = self.read_u32()?;
-                            let src_type = self.read_u32()?;
-                            // Check destination array is mutable
-                            if let Some(GcTypeDef::Array { elem_mutable, .. }) =
-                                self.module.gc_types.get(dst_type as usize)
-                            {
-                                if !elem_mutable {
-                                    return Err(WasmError::TypeMismatch);
-                                }
+                            15 => {
+                                // array.len: pop ref, push i32
+                                let _ = self.pop_opd()?;
+                                self.push_val(ValType::I32);
                             }
-                            // Check src and dst array element types are compatible
-                            {
-                                let dst_elem =
-                                    if let Some(GcTypeDef::Array { ref elem_type, .. }) =
-                                        self.module.gc_types.get(dst_type as usize)
-                                    {
-                                        Some(*elem_type)
-                                    } else {
-                                        None
-                                    };
-                                let src_elem =
-                                    if let Some(GcTypeDef::Array { ref elem_type, .. }) =
-                                        self.module.gc_types.get(src_type as usize)
-                                    {
-                                        Some(*elem_type)
-                                    } else {
-                                        None
-                                    };
-                                if let (Some(dst_st), Some(src_st)) = (dst_elem, src_elem) {
-                                    // Packed types must match exactly; val types must be subtypes
-                                    let compatible = match (&src_st, &dst_st) {
-                                        (StorageType::I8, StorageType::I8) => true,
-                                        (StorageType::I16, StorageType::I16) => true,
-                                        (StorageType::Val(sv), StorageType::Val(dv)) => {
-                                            val_is_subtype(*sv, *dv)
-                                        }
-                                        // RefType with same type index is compatible
-                                        (
-                                            StorageType::RefType(_, si),
-                                            StorageType::RefType(_, di),
-                                        ) => {
-                                            if si == di {
-                                                true
-                                            } else {
-                                                // Check subtype chain: src must be a declared subtype of dst
-                                                is_type_index_subtype(*si, *di, self.module)
+                            16 => {
+                                // array.fill: typeidx — pop len, pop val, pop idx, pop ref
+                                let type_idx = self.read_u32()?;
+                                // Check array is mutable and validate fill value type
+                                if let Some(GcTypeDef::Array {
+                                    elem_mutable,
+                                    ref elem_type,
+                                }) = self.module.gc_types.get(type_idx as usize)
+                                {
+                                    if !elem_mutable {
+                                        return Err(WasmError::TypeMismatch);
+                                    }
+                                    let unpacked = elem_type.unpack();
+                                    let _ = self.pop_opd()?; // len
+                                                             // Check fill value type matches array element type
+                                    let val = self.pop_opd()?;
+                                    if let StackType::Known(vt) = val {
+                                        if is_ref_type(unpacked) {
+                                            // For reference element types, fill value must be a ref type
+                                            if !is_ref_type(vt) && vt != ValType::NoneRef {
+                                                return Err(WasmError::TypeMismatch);
+                                            }
+                                        } else {
+                                            // For numeric/vector element types, fill value must match
+                                            if is_ref_type(vt) {
+                                                return Err(WasmError::TypeMismatch);
                                             }
                                         }
-                                        // RefType vs Val: check abstract subtyping only
-                                        (StorageType::RefType(sv, _), StorageType::Val(dv)) => {
-                                            val_is_subtype(*sv, *dv)
-                                        }
-                                        (StorageType::Val(sv), StorageType::RefType(dv, _)) => {
-                                            val_is_subtype(*sv, *dv)
-                                        }
-                                        _ => false,
-                                    };
-                                    if !compatible {
-                                        return Err(WasmError::TypeMismatch);
                                     }
+                                    let _ = self.pop_opd()?; // idx
+                                    let _ = self.pop_opd()?; // ref
+                                } else {
+                                    let _ = self.pop_opd()?; // len
+                                    let _ = self.pop_opd()?; // val
+                                    let _ = self.pop_opd()?; // idx
+                                    let _ = self.pop_opd()?; // ref
                                 }
                             }
-                            let _ = self.pop_opd()?; // len
-                            let _ = self.pop_opd()?; // src idx
-                            let _ = self.pop_opd()?; // src ref
-                            let _ = self.pop_opd()?; // dst idx
-                            let _ = self.pop_opd()?; // dst ref
-                        }
-                        18 => {
-                            // array.init_data: typeidx + dataidx — pop len, pop src_off, pop dst_idx, pop ref
-                            let type_idx = self.read_u32()?;
-                            let _ = self.read_u32()?;
-                            // Check array is mutable and element type is numeric or vector
-                            if let Some(GcTypeDef::Array {
-                                elem_mutable,
-                                ref elem_type,
-                            }) = self.module.gc_types.get(type_idx as usize)
-                            {
-                                if !elem_mutable {
-                                    return Err(WasmError::TypeMismatch);
-                                }
-                                // array.init_data requires numeric or vector element type
-                                let unpacked = elem_type.unpack();
-                                if is_ref_type(unpacked) {
-                                    return Err(WasmError::TypeMismatch);
-                                }
-                            }
-                            let _ = self.pop_opd()?; // len
-                            let _ = self.pop_opd()?; // src offset
-                            let _ = self.pop_opd()?; // dst idx
-                            let _ = self.pop_opd()?; // ref
-                        }
-                        19 => {
-                            // array.init_elem: typeidx + elemidx — pop len, pop src_off, pop dst_idx, pop ref
-                            let type_idx = self.read_u32()?;
-                            let elem_idx = self.read_u32()?;
-                            // Check array is mutable
-                            if let Some(GcTypeDef::Array {
-                                elem_mutable,
-                                ref elem_type,
-                            }) = self.module.gc_types.get(type_idx as usize)
-                            {
-                                if !elem_mutable {
-                                    return Err(WasmError::TypeMismatch);
-                                }
-                                // Check element segment type is compatible with array element type
-                                let arr_unpacked = elem_type.unpack();
-                                if let Some(seg) =
-                                    self.module.element_segments.get(elem_idx as usize)
+                            17 => {
+                                // array.copy: dst_typeidx + src_typeidx — pop len, pop src_idx, pop src_ref, pop dst_idx, pop dst_ref
+                                let dst_type = self.read_u32()?;
+                                let src_type = self.read_u32()?;
+                                // Check destination array is mutable
+                                if let Some(GcTypeDef::Array { elem_mutable, .. }) =
+                                    self.module.gc_types.get(dst_type as usize)
                                 {
-                                    let seg_type = seg.elem_type;
-                                    // For numeric array types, elem segment must also be numeric
-                                    if !is_ref_type(arr_unpacked) && is_ref_type(seg_type) {
+                                    if !elem_mutable {
                                         return Err(WasmError::TypeMismatch);
                                     }
-                                    // For ref array types, elem segment type must be subtype
-                                    if is_ref_type(arr_unpacked)
-                                        && is_ref_type(seg_type)
-                                        && !val_is_subtype(seg_type, arr_unpacked)
+                                }
+                                // Check src and dst array element types are compatible
+                                {
+                                    let dst_elem =
+                                        if let Some(GcTypeDef::Array { ref elem_type, .. }) =
+                                            self.module.gc_types.get(dst_type as usize)
+                                        {
+                                            Some(*elem_type)
+                                        } else {
+                                            None
+                                        };
+                                    let src_elem =
+                                        if let Some(GcTypeDef::Array { ref elem_type, .. }) =
+                                            self.module.gc_types.get(src_type as usize)
+                                        {
+                                            Some(*elem_type)
+                                        } else {
+                                            None
+                                        };
+                                    if let (Some(dst_st), Some(src_st)) = (dst_elem, src_elem) {
+                                        // Packed types must match exactly; val types must be subtypes
+                                        let compatible = match (&src_st, &dst_st) {
+                                            (StorageType::I8, StorageType::I8) => true,
+                                            (StorageType::I16, StorageType::I16) => true,
+                                            (StorageType::Val(sv), StorageType::Val(dv)) => {
+                                                val_is_subtype(*sv, *dv)
+                                            }
+                                            // RefType with same type index is compatible
+                                            (
+                                                StorageType::RefType(_, si),
+                                                StorageType::RefType(_, di),
+                                            ) => {
+                                                if si == di {
+                                                    true
+                                                } else {
+                                                    // Check subtype chain: src must be a declared subtype of dst
+                                                    is_type_index_subtype(*si, *di, self.module)
+                                                }
+                                            }
+                                            // RefType vs Val: check abstract subtyping only
+                                            (StorageType::RefType(sv, _), StorageType::Val(dv)) => {
+                                                val_is_subtype(*sv, *dv)
+                                            }
+                                            (StorageType::Val(sv), StorageType::RefType(dv, _)) => {
+                                                val_is_subtype(*sv, *dv)
+                                            }
+                                            _ => false,
+                                        };
+                                        if !compatible {
+                                            return Err(WasmError::TypeMismatch);
+                                        }
+                                    }
+                                }
+                                let _ = self.pop_opd()?; // len
+                                let _ = self.pop_opd()?; // src idx
+                                let _ = self.pop_opd()?; // src ref
+                                let _ = self.pop_opd()?; // dst idx
+                                let _ = self.pop_opd()?; // dst ref
+                            }
+                            18 => {
+                                // array.init_data: typeidx + dataidx — pop len, pop src_off, pop dst_idx, pop ref
+                                let type_idx = self.read_u32()?;
+                                let _ = self.read_u32()?;
+                                // Check array is mutable and element type is numeric or vector
+                                if let Some(GcTypeDef::Array {
+                                    elem_mutable,
+                                    ref elem_type,
+                                }) = self.module.gc_types.get(type_idx as usize)
+                                {
+                                    if !elem_mutable {
+                                        return Err(WasmError::TypeMismatch);
+                                    }
+                                    // array.init_data requires numeric or vector element type
+                                    let unpacked = elem_type.unpack();
+                                    if is_ref_type(unpacked) {
+                                        return Err(WasmError::TypeMismatch);
+                                    }
+                                }
+                                let _ = self.pop_opd()?; // len
+                                let _ = self.pop_opd()?; // src offset
+                                let _ = self.pop_opd()?; // dst idx
+                                let _ = self.pop_opd()?; // ref
+                            }
+                            19 => {
+                                // array.init_elem: typeidx + elemidx — pop len, pop src_off, pop dst_idx, pop ref
+                                let type_idx = self.read_u32()?;
+                                let elem_idx = self.read_u32()?;
+                                // Check array is mutable
+                                if let Some(GcTypeDef::Array {
+                                    elem_mutable,
+                                    ref elem_type,
+                                }) = self.module.gc_types.get(type_idx as usize)
+                                {
+                                    if !elem_mutable {
+                                        return Err(WasmError::TypeMismatch);
+                                    }
+                                    // Check element segment type is compatible with array element type
+                                    let arr_unpacked = elem_type.unpack();
+                                    if let Some(seg) =
+                                        self.module.element_segments.get(elem_idx as usize)
                                     {
-                                        return Err(WasmError::TypeMismatch);
+                                        let seg_type = seg.elem_type;
+                                        // For numeric array types, elem segment must also be numeric
+                                        if !is_ref_type(arr_unpacked) && is_ref_type(seg_type) {
+                                            return Err(WasmError::TypeMismatch);
+                                        }
+                                        // For ref array types, elem segment type must be subtype
+                                        if is_ref_type(arr_unpacked)
+                                            && is_ref_type(seg_type)
+                                            && !val_is_subtype(seg_type, arr_unpacked)
+                                        {
+                                            return Err(WasmError::TypeMismatch);
+                                        }
                                     }
                                 }
+                                let _ = self.pop_opd()?; // len
+                                let _ = self.pop_opd()?; // src offset
+                                let _ = self.pop_opd()?; // dst idx
+                                let _ = self.pop_opd()?; // ref
                             }
-                            let _ = self.pop_opd()?; // len
-                            let _ = self.pop_opd()?; // src offset
-                            let _ = self.pop_opd()?; // dst idx
-                            let _ = self.pop_opd()?; // ref
-                        }
-                        20 | 21 => {
-                            // ref.test: heaptype — pop ref, push i32
-                            let _ = self.read_i32()?;
-                            let _ = self.pop_opd()?;
-                            self.push_val(ValType::I32);
-                        }
-                        22 | 23 => {
-                            // ref.cast: heaptype — pop ref, push ref
-                            let _ = self.read_i32()?;
-                            let _ = self.pop_opd()?;
-                            self.push_opd(StackType::Unknown);
-                        }
-                        24 | 25 => {
-                            // br_on_cast, br_on_cast_fail
-                            let flags = self.read_u8()?;
-                            let label = self.read_u32()?;
-                            let ht1 = self.read_i32()?; // source heap type
-                            let ht2 = self.read_i32()?; // target heap type
-                                                        // Validate: target heap type (ht2) must be a subtype of source heap type (ht1)
-                                                        // Map heap type to abstract ValType for subtype checking
-                            fn heap_type_to_val(ht: i32, nullable: bool) -> Option<ValType> {
-                                match ht {
-                                    -18 => {
-                                        if nullable {
-                                            Some(ValType::NullableAnyRef)
-                                        } else {
-                                            Some(ValType::AnyRef)
-                                        }
-                                    }
-                                    -19 => {
-                                        if nullable {
-                                            Some(ValType::NullableEqRef)
-                                        } else {
-                                            Some(ValType::EqRef)
-                                        }
-                                    }
-                                    -20 => Some(ValType::I31Ref), // i31
-                                    -21 => {
-                                        if nullable {
-                                            Some(ValType::NullableStructRef)
-                                        } else {
-                                            Some(ValType::StructRef)
-                                        }
-                                    }
-                                    -22 => {
-                                        if nullable {
-                                            Some(ValType::NullableArrayRef)
-                                        } else {
-                                            Some(ValType::ArrayRef)
-                                        }
-                                    }
-                                    -16 => {
-                                        if nullable {
-                                            Some(ValType::FuncRef)
-                                        } else {
-                                            Some(ValType::NonNullableFuncRef)
-                                        }
-                                    }
-                                    -17 => Some(ValType::ExternRef), // extern
-                                    -15 => Some(ValType::NoneRef),   // none
-                                    -13 => Some(ValType::NullFuncRef), // nofunc
-                                    -14 => Some(ValType::NullExternRef), // noextern
-                                    -23 => Some(ValType::ExnRef),    // exn
-                                    _ if ht >= 0 => {
-                                        if nullable {
-                                            Some(ValType::NullableTypedFuncRef)
-                                        } else {
-                                            Some(ValType::TypedFuncRef)
-                                        }
-                                    }
-                                    _ => None,
-                                }
+                            20 | 21 => {
+                                // ref.test: heaptype — pop ref, push i32
+                                let _ = self.read_i32()?;
+                                let _ = self.pop_opd()?;
+                                self.push_val(ValType::I32);
                             }
-                            let ht1_null = (flags & 1) != 0;
-                            let ht2_null = (flags & 2) != 0;
-                            // Ref type subtyping: (ref null2? ht2) <: (ref null1? ht1) requires:
-                            // 1. If ht2 is nullable, ht1 must also be nullable
-                            if ht2_null && !ht1_null {
-                                return Err(WasmError::TypeMismatch);
-                            }
-                            if let (Some(t1), Some(t2)) = (
-                                heap_type_to_val(ht1, ht1_null),
-                                heap_type_to_val(ht2, ht2_null),
-                            ) {
-                                // 2. ht2 must be a subtype of ht1 (heap type subtyping)
-                                if !val_is_subtype(t2, t1) {
-                                    return Err(WasmError::TypeMismatch);
-                                }
-                            }
-                            // Get label types for the branch target
-                            let label_types = self.label_types(label as usize)?;
-                            let n = label_types.len();
-                            // Compute the branch type (what gets sent to the label) and
-                            // fall-through type (what stays on the stack)
-                            let diff_null = ht1_null && !ht2_null;
-                            let branch_top = if sub == 24 {
-                                // br_on_cast: branch sends rt2
-                                heap_type_to_val(ht2, ht2_null)
-                            } else {
-                                // br_on_cast_fail: branch sends rt1 \ rt2 (difference)
-                                heap_type_to_val(ht1, diff_null)
-                            };
-                            let fallthru_top = if sub == 24 {
-                                // br_on_cast: fall-through gets rt1 \ rt2
-                                heap_type_to_val(ht1, diff_null)
-                            } else {
-                                // br_on_cast_fail: fall-through gets rt2
-                                heap_type_to_val(ht2, ht2_null)
-                            };
-                            // Check branch type against label's top type
-                            if let Some(bt) = branch_top {
-                                if n > 0 {
-                                    let label_top = label_types[n - 1];
-                                    if is_ref_type(label_top) && !val_is_subtype(bt, label_top) {
-                                        return Err(WasmError::TypeMismatch);
-                                    }
-                                }
-                            }
-                            // Pop [t* rt1]: pop rt1 first, then t* in reverse
-                            let _ = self.pop_opd()?; // pop rt1 (the value being cast)
-                                                     // Pop and check t* (the label types minus the last one)
-                            for i in (0..n.saturating_sub(1)).rev() {
-                                self.pop_expect(label_types[i])?;
-                            }
-                            // Push [t* fallthru]: push t* back, then push the fall-through type
-                            for i in 0..n.saturating_sub(1) {
-                                self.push_val(label_types[i]);
-                            }
-                            if let Some(ft) = fallthru_top {
-                                self.push_val(ft);
-                            } else {
+                            22 | 23 => {
+                                // ref.cast: heaptype — pop ref, push ref
+                                let _ = self.read_i32()?;
+                                let _ = self.pop_opd()?;
                                 self.push_opd(StackType::Unknown);
                             }
+                            24 | 25 => {
+                                // br_on_cast, br_on_cast_fail
+                                let flags = self.read_u8()?;
+                                let label = self.read_u32()?;
+                                let ht1 = self.read_i32()?; // source heap type
+                                let ht2 = self.read_i32()?; // target heap type
+                                                            // Validate: target heap type (ht2) must be a subtype of source heap type (ht1)
+                                                            // Map heap type to abstract ValType for subtype checking
+                                fn heap_type_to_val(ht: i32, nullable: bool) -> Option<ValType> {
+                                    match ht {
+                                        -18 => {
+                                            if nullable {
+                                                Some(ValType::NullableAnyRef)
+                                            } else {
+                                                Some(ValType::AnyRef)
+                                            }
+                                        }
+                                        -19 => {
+                                            if nullable {
+                                                Some(ValType::NullableEqRef)
+                                            } else {
+                                                Some(ValType::EqRef)
+                                            }
+                                        }
+                                        -20 => Some(ValType::I31Ref), // i31
+                                        -21 => {
+                                            if nullable {
+                                                Some(ValType::NullableStructRef)
+                                            } else {
+                                                Some(ValType::StructRef)
+                                            }
+                                        }
+                                        -22 => {
+                                            if nullable {
+                                                Some(ValType::NullableArrayRef)
+                                            } else {
+                                                Some(ValType::ArrayRef)
+                                            }
+                                        }
+                                        -16 => {
+                                            if nullable {
+                                                Some(ValType::FuncRef)
+                                            } else {
+                                                Some(ValType::NonNullableFuncRef)
+                                            }
+                                        }
+                                        -17 => Some(ValType::ExternRef), // extern
+                                        -15 => Some(ValType::NoneRef),   // none
+                                        -13 => Some(ValType::NullFuncRef), // nofunc
+                                        -14 => Some(ValType::NullExternRef), // noextern
+                                        -23 => Some(ValType::ExnRef),    // exn
+                                        _ if ht >= 0 => {
+                                            if nullable {
+                                                Some(ValType::NullableTypedFuncRef)
+                                            } else {
+                                                Some(ValType::TypedFuncRef)
+                                            }
+                                        }
+                                        _ => None,
+                                    }
+                                }
+                                let ht1_null = (flags & 1) != 0;
+                                let ht2_null = (flags & 2) != 0;
+                                // Ref type subtyping: (ref null2? ht2) <: (ref null1? ht1) requires:
+                                // 1. If ht2 is nullable, ht1 must also be nullable
+                                if ht2_null && !ht1_null {
+                                    return Err(WasmError::TypeMismatch);
+                                }
+                                if let (Some(t1), Some(t2)) = (
+                                    heap_type_to_val(ht1, ht1_null),
+                                    heap_type_to_val(ht2, ht2_null),
+                                ) {
+                                    // 2. ht2 must be a subtype of ht1 (heap type subtyping)
+                                    if !val_is_subtype(t2, t1) {
+                                        return Err(WasmError::TypeMismatch);
+                                    }
+                                }
+                                // Get label types for the branch target
+                                let label_types = self.label_types(label as usize)?;
+                                let n = label_types.len();
+                                // Compute the branch type (what gets sent to the label) and
+                                // fall-through type (what stays on the stack)
+                                let diff_null = ht1_null && !ht2_null;
+                                let branch_top = if sub == 24 {
+                                    // br_on_cast: branch sends rt2
+                                    heap_type_to_val(ht2, ht2_null)
+                                } else {
+                                    // br_on_cast_fail: branch sends rt1 \ rt2 (difference)
+                                    heap_type_to_val(ht1, diff_null)
+                                };
+                                let fallthru_top = if sub == 24 {
+                                    // br_on_cast: fall-through gets rt1 \ rt2
+                                    heap_type_to_val(ht1, diff_null)
+                                } else {
+                                    // br_on_cast_fail: fall-through gets rt2
+                                    heap_type_to_val(ht2, ht2_null)
+                                };
+                                // Check branch type against label's top type
+                                if let Some(bt) = branch_top {
+                                    if n > 0 {
+                                        let label_top = label_types[n - 1];
+                                        if is_ref_type(label_top) && !val_is_subtype(bt, label_top)
+                                        {
+                                            return Err(WasmError::TypeMismatch);
+                                        }
+                                    }
+                                }
+                                // Pop [t* rt1]: pop rt1 first, then t* in reverse
+                                let _ = self.pop_opd()?; // pop rt1 (the value being cast)
+                                                         // Pop and check t* (the label types minus the last one)
+                                for i in (0..n.saturating_sub(1)).rev() {
+                                    self.pop_expect(label_types[i])?;
+                                }
+                                // Push [t* fallthru]: push t* back, then push the fall-through type
+                                for i in 0..n.saturating_sub(1) {
+                                    self.push_val(label_types[i]);
+                                }
+                                if let Some(ft) = fallthru_top {
+                                    self.push_val(ft);
+                                } else {
+                                    self.push_opd(StackType::Unknown);
+                                }
+                            }
+                            26 | 27 => {
+                                // any.convert_extern, extern.convert_any: pop ref, push ref
+                                let _ = self.pop_opd()?;
+                                self.push_opd(StackType::Unknown);
+                            }
+                            28 => {
+                                // ref.i31: pop i32, push i31ref
+                                self.pop_expect(ValType::I32)?;
+                                self.push_val(ValType::I31Ref);
+                            }
+                            29 | 30 => {
+                                // i31.get_s, i31.get_u: pop i31ref, push i32
+                                let _ = self.pop_opd()?;
+                                self.push_val(ValType::I32);
+                            }
+                            _ => {} // unknown GC sub-opcode — skip
                         }
-                        26 | 27 => {
-                            // any.convert_extern, extern.convert_any: pop ref, push ref
-                            let _ = self.pop_opd()?;
-                            self.push_opd(StackType::Unknown);
-                        }
-                        28 => {
-                            // ref.i31: pop i32, push i31ref
-                            self.pop_expect(ValType::I32)?;
-                            self.push_val(ValType::I31Ref);
-                        }
-                        29 | 30 => {
-                            // i31.get_s, i31.get_u: pop i31ref, push i32
-                            let _ = self.pop_opd()?;
-                            self.push_val(ValType::I32);
-                        }
-                        _ => {} // unknown GC sub-opcode — skip
                     }
                 }
 
@@ -2806,6 +2887,7 @@ impl<'a> Validator<'a> {
 
     /// Validate SIMD instructions for type-checking purposes.
     /// Handles immediate parsing and stack effects.
+    #[cfg(feature = "simd")]
     fn validate_simd(&mut self, sub: u32) -> Result<(), WasmError> {
         match sub {
             // v128.load
@@ -3232,6 +3314,7 @@ impl<'a> Validator<'a> {
 
 /// SIMD instruction signature categories
 #[derive(Debug, Clone, Copy)]
+#[cfg(feature = "simd")]
 enum SimdSig {
     UnaryV128,   // v128 -> v128
     BinaryV128,  // v128 x v128 -> v128
@@ -3242,6 +3325,7 @@ enum SimdSig {
 
 /// Classify a SIMD sub-opcode by its stack signature.
 /// Derived from the runtime.rs execution engine's actual pop/push patterns.
+#[cfg(feature = "simd")]
 fn simd_op_signature(sub: u32) -> SimdSig {
     match sub {
         // ── v128 -> i32 (test/bitmask) ──

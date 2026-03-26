@@ -64,6 +64,10 @@ pub(super) fn execute_gc(inst: &mut WasmInstance) -> ExecResult {
             // struct.new: typeidx — pop fields (in reverse), push ref
             let type_idx = try_exec!(inst.read_leb128_u32());
             let field_count = inst.gc_struct_field_count(type_idx);
+            let extra = inst.fuel_state.fuel_costs.gc_cost(field_count as u64);
+            if !inst.fuel_state.consume_extra(extra) {
+                return ExecResult::OutOfFuel;
+            }
             let mut fields = vec![Value::I32(0); field_count];
             for i in (0..field_count).rev() {
                 fields[i] = try_exec!(inst.pop());
@@ -78,6 +82,10 @@ pub(super) fn execute_gc(inst: &mut WasmInstance) -> ExecResult {
             // struct.new_default: typeidx — push ref with default fields
             let type_idx = try_exec!(inst.read_leb128_u32());
             let field_count = inst.gc_struct_field_count(type_idx);
+            let extra = inst.fuel_state.fuel_costs.gc_cost(field_count as u64);
+            if !inst.fuel_state.consume_extra(extra) {
+                return ExecResult::OutOfFuel;
+            }
             let mut fields = Vec::with_capacity(field_count);
             for i in 0..field_count {
                 fields.push(inst.gc_struct_field_default(type_idx, i));
@@ -157,6 +165,10 @@ pub(super) fn execute_gc(inst: &mut WasmInstance) -> ExecResult {
             let type_idx = try_exec!(inst.read_leb128_u32());
             let length = try_exec!(inst.pop_i32()) as u32;
             let init_val = try_exec!(inst.pop());
+            let extra = inst.fuel_state.fuel_costs.gc_cost(length as u64);
+            if !inst.fuel_state.consume_extra(extra) {
+                return ExecResult::OutOfFuel;
+            }
             let elements = vec![init_val; length as usize];
             let heap_idx = inst.gc_store.gc_heap.len() as u32;
             inst.gc_store
@@ -168,6 +180,10 @@ pub(super) fn execute_gc(inst: &mut WasmInstance) -> ExecResult {
             // array.new_default: typeidx — pop length, allocate with defaults
             let type_idx = try_exec!(inst.read_leb128_u32());
             let length = try_exec!(inst.pop_i32()) as u32;
+            let extra = inst.fuel_state.fuel_costs.gc_cost(length as u64);
+            if !inst.fuel_state.consume_extra(extra) {
+                return ExecResult::OutOfFuel;
+            }
             let default_val = inst.gc_array_elem_default(type_idx);
             let elements = vec![default_val; length as usize];
             let heap_idx = inst.gc_store.gc_heap.len() as u32;
@@ -180,6 +196,10 @@ pub(super) fn execute_gc(inst: &mut WasmInstance) -> ExecResult {
             // array.new_fixed: typeidx + count — pop count values, allocate
             let type_idx = try_exec!(inst.read_leb128_u32());
             let count = try_exec!(inst.read_leb128_u32()) as usize;
+            let extra = inst.fuel_state.fuel_costs.gc_cost(count as u64);
+            if !inst.fuel_state.consume_extra(extra) {
+                return ExecResult::OutOfFuel;
+            }
             let mut elements = vec![Value::I32(0); count];
             for i in (0..count).rev() {
                 elements[i] = try_exec!(inst.pop());
@@ -197,6 +217,10 @@ pub(super) fn execute_gc(inst: &mut WasmInstance) -> ExecResult {
             let length = try_exec!(inst.pop_i32()) as u32;
             let offset = try_exec!(inst.pop_i32()) as u32;
             let elements = try_exec!(inst.gc_array_from_data(type_idx, data_idx, offset, length));
+            let extra = inst.fuel_state.fuel_costs.gc_cost(length as u64);
+            if !inst.fuel_state.consume_extra(extra) {
+                return ExecResult::OutOfFuel;
+            }
             let heap_idx = inst.gc_store.gc_heap.len() as u32;
             inst.gc_store
                 .gc_heap
@@ -210,6 +234,10 @@ pub(super) fn execute_gc(inst: &mut WasmInstance) -> ExecResult {
             let length = try_exec!(inst.pop_i32()) as u32;
             let offset = try_exec!(inst.pop_i32()) as u32;
             let elements = try_exec!(inst.gc_array_from_elem(elem_idx, offset, length));
+            let extra = inst.fuel_state.fuel_costs.gc_cost(length as u64);
+            if !inst.fuel_state.consume_extra(extra) {
+                return ExecResult::OutOfFuel;
+            }
             let heap_idx = inst.gc_store.gc_heap.len() as u32;
             inst.gc_store
                 .gc_heap
@@ -328,6 +356,10 @@ pub(super) fn execute_gc(inst: &mut WasmInstance) -> ExecResult {
                     if end > elements.len() {
                         return ExecResult::Trap(WasmError::ArrayOutOfBounds);
                     }
+                    let extra = inst.fuel_state.fuel_costs.gc_cost(length as u64);
+                    if !inst.fuel_state.consume_extra(extra) {
+                        return ExecResult::OutOfFuel;
+                    }
                     for i in offset as usize..end {
                         elements[i] = wrapped;
                     }
@@ -390,6 +422,10 @@ pub(super) fn execute_gc(inst: &mut WasmInstance) -> ExecResult {
                         return ExecResult::Trap(WasmError::TypeMismatch);
                     }
                 }
+                let extra = inst.fuel_state.fuel_costs.gc_cost(length as u64);
+                if !inst.fuel_state.consume_extra(extra) {
+                    return ExecResult::OutOfFuel;
+                }
                 if length > 0 {
                     // Copy elements, handling overlap
                     let src_elems = {
@@ -448,6 +484,10 @@ pub(super) fn execute_gc(inst: &mut WasmInstance) -> ExecResult {
             // Then check data source bounds
             let src_elems =
                 try_exec!(inst.gc_array_from_data(type_idx, data_idx, src_offset, length));
+            let extra = inst.fuel_state.fuel_costs.gc_cost(length as u64);
+            if !inst.fuel_state.consume_extra(extra) {
+                return ExecResult::OutOfFuel;
+            }
             match &mut inst.gc_store.gc_heap[heap_idx] {
                 GcObject::Array { elements, .. } => {
                     for i in 0..length as usize {
@@ -490,6 +530,10 @@ pub(super) fn execute_gc(inst: &mut WasmInstance) -> ExecResult {
             }
             // Then check element source bounds
             let src_elems = try_exec!(inst.gc_array_from_elem(elem_idx, src_offset, length));
+            let extra = inst.fuel_state.fuel_costs.gc_cost(length as u64);
+            if !inst.fuel_state.consume_extra(extra) {
+                return ExecResult::OutOfFuel;
+            }
             match &mut inst.gc_store.gc_heap[heap_idx] {
                 GcObject::Array { elements, .. } => {
                     for i in 0..length as usize {
