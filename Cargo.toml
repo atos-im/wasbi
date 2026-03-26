@@ -7,6 +7,10 @@ license = "MIT"
 categories = ["wasm", "no-std", "embedded"]
 keywords = ["wasm", "interpreter", "no_std", "webassembly"]
 readme = "README.md"
+repository = "https://github.com/atos-im/wasbi"
+homepage = "https://github.com/atos-im/wasbi"
+documentation = "https://docs.rs/wasbi"
+rust-version = "1.75"
 
 [features]
 default = ["simd", "gc", "exceptions", "threads", "memory64"]
@@ -19,6 +23,9 @@ spec-test-internals = []
 
 [dependencies]
 libm = "0.2"
+
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false }
 
 [[bench]]
 name = "basic"

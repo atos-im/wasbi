@@ -23,6 +23,12 @@ name = "fuzz_execute"
 path = "fuzz_targets/fuzz_execute.rs"
 doc = false
 
+[[bin]]
+name = "fuzz_differential"
+path = "fuzz_targets/fuzz_differential.rs"
+doc = false
+
 [dependencies]
 wasbi = { path = ".." }
+wasmi = "0.44"
 libfuzzer-sys = "0.4"
