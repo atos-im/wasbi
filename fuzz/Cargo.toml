@@ -1,0 +1,28 @@
+[package]
+name = "wasbi-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata.cargo-fuzz]
+# cargo install cargo-fuzz
+# cargo fuzz run fuzz_decode
+
+[[bin]]
+name = "fuzz_decode"
+path = "fuzz_targets/fuzz_decode.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_validate"
+path = "fuzz_targets/fuzz_validate.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_execute"
+path = "fuzz_targets/fuzz_execute.rs"
+doc = false
+
+[dependencies]
+wasbi = { path = ".." }
+libfuzzer-sys = "0.4"

@@ -1,0 +1,24 @@
+[package]
+name = "wasbi"
+version = "0.1.0"
+edition = "2021"
+description = "A lightweight, no_std WebAssembly interpreter"
+license = "MIT"
+categories = ["wasm", "no-std", "embedded"]
+keywords = ["wasm", "interpreter", "no_std", "webassembly"]
+readme = "README.md"
+
+[features]
+default = ["simd", "gc", "exceptions", "threads", "memory64"]
+simd = []
+gc = []
+exceptions = []
+threads = []
+memory64 = []
+
+[dependencies]
+libm = "0.2"
+
+[[bench]]
+name = "basic"
+harness = false
