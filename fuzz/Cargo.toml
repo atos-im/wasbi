@@ -4,7 +4,8 @@ version = "0.0.0"
 publish = false
 edition = "2021"
 
-[package.metadata.cargo-fuzz]
+[package.metadata]
+cargo-fuzz = true
 # cargo install cargo-fuzz
 # cargo fuzz run fuzz_decode
 
